@@ -1,6 +1,6 @@
 //! Files folded and unfolded beside themselves and over themselves.
 
-use orimoji::files::{self, FilesError, Output};
+use orimoji::files::{self, FilesError, FoldedFiles, Output};
 use orimoji::{Alphabet, Fold, Judged, Squeeze, TableOptions, UnfoldError};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,17 @@ fn scratch(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a temporary folder");
     dir
+}
+
+/// The `.orinv` of a fold's one group, if it has one.
+fn orinv_of(folded: &FoldedFiles) -> Option<PathBuf> {
+    assert!(folded.groups.len() < 2, "{:?}", folded.groups);
+    folded.groups.first().map(|group| group.orinv.clone())
+}
+
+/// The files of a fold that share a unit, in order, of every group.
+fn sharing_of(folded: &FoldedFiles) -> Vec<PathBuf> {
+    folded.groups.iter().flat_map(|group| group.files.clone()).collect()
 }
 
 /// The example at `examples/data/<name>`.
@@ -65,9 +76,13 @@ fn files_folded_beside_themselves_unfold_back_beside_those() {
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
     let ori = [dir.join("a.txt.ori"), dir.join("b.txt.ori"), dir.join("c.txt.ori")];
     assert_eq!(folded.written, ori);
-    assert_eq!(folded.sharing, ori, "chapters of one book share their unit");
+    assert_eq!(sharing_of(&folded), ori, "chapters of one book share their unit");
     let name = dir.file_name().unwrap().to_string_lossy();
-    assert_eq!(folded.orinv, Some(dir.join(format!("{name}.orinv"))), "named after their folder");
+    assert_eq!(
+        orinv_of(&folded),
+        Some(dir.join(format!("{name}.orinv"))),
+        "named after their folder"
+    );
     assert_eq!(folded.judged, Judged::Weighed);
     for (path, bytes) in &originals {
         assert_eq!(&std::fs::read(path).unwrap(), bytes, "the originals are left alone");
@@ -91,7 +106,7 @@ fn files_unlike_each_other_fold_each_alone() {
     let paths: Vec<PathBuf> = originals.iter().map(|(path, _)| path.clone()).collect();
     let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
-    assert_eq!((&folded.orinv, folded.sharing.len()), (&None, 0));
+    assert_eq!((orinv_of(&folded), sharing_of(&folded).len()), (None, 0));
     let mut size = 0;
     for ((path, bytes), written) in originals.iter().zip(&folded.written) {
         let text = std::fs::read_to_string(written).unwrap();
@@ -122,8 +137,8 @@ fn a_file_unlike_the_rest_folds_alone_and_the_rest_share() {
     paths.extend(chapters(&book, 4).into_iter().map(|(path, _)| path));
     let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
-    assert_eq!(folded.orinv, Some(book.join("book.orinv")));
-    assert_eq!(folded.sharing, folded.written[1..], "the chapters share");
+    assert_eq!(orinv_of(&folded), Some(book.join("book.orinv")));
+    assert_eq!(sharing_of(&folded), folded.written[1..], "the chapters share");
     let alone = std::fs::read_to_string(&folded.written[0]).unwrap();
     assert!(alone.starts_with("=== orimoji 3 text base64url ===\n=== unit ==="), "{alone}");
     for path in &paths {
@@ -224,14 +239,14 @@ fn auto_folds_together_the_text_files_that_share_and_the_rest_as_it_chose() {
         names,
         ["a.txt.ori", "b.txt.ori", "c.txt.ori", "listing.tsv.folded", "drawing.txt.ori"]
     );
-    assert_eq!(folded.sharing, folded.written[..3]);
+    assert_eq!(sharing_of(&folded), folded.written[..3]);
     let name = dir.file_name().unwrap().to_string_lossy();
-    assert_eq!(folded.orinv, Some(dir.join(format!("{name}.orinv"))));
+    assert_eq!(orinv_of(&folded), Some(dir.join(format!("{name}.orinv"))));
     // Told where, the .orinv goes there.
     let units = dir.join("units");
     let elsewhere = Fold { orinv_dir: Some(units.clone()), ..how.clone() };
     let again = files::fold_files(&paths, &elsewhere, &Output::Suffix(".again".into())).unwrap();
-    assert_eq!(again.orinv, Some(units.join(format!("{name}.orinv"))));
+    assert_eq!(orinv_of(&again), Some(units.join(format!("{name}.orinv"))));
     let table = std::fs::read_to_string(&folded.written[3]).unwrap();
     assert!(table.starts_with("=== orimoji 2 table base64url"), "{table}");
     let drawing = std::fs::read_to_string(&folded.written[4]).unwrap();
@@ -261,7 +276,7 @@ fn text_files_folded_together_share_an_orinv_named_after_their_folder() {
     let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
     let orinv = chapters.join("chapters.orinv");
-    assert_eq!(folded.orinv.as_ref(), Some(&orinv));
+    assert_eq!(orinv_of(&folded).as_ref(), Some(&orinv));
     for written in &folded.written {
         let first = std::fs::read_to_string(written).unwrap();
         assert!(first.starts_with("=== orimoji 3 text base64url orinv=chapters.orinv unit="));
@@ -282,7 +297,7 @@ fn text_files_folded_together_share_an_orinv_named_after_their_folder() {
     // Another set, folded there meanwhile, put its own unit in that place: refused too.
     let pair = [put(&chapters, "x.txt", chapter(10)), put(&chapters, "y.txt", chapter(11))];
     let other = files::fold_files(&pair, &how, &Output::Suffix(".else".into())).unwrap();
-    assert_eq!(other.orinv.as_ref(), Some(&orinv));
+    assert_eq!(orinv_of(&other).as_ref(), Some(&orinv));
     match files::unfold_files(&folded.written, None, None, &Output::default()) {
         Err(FilesError::Unfold { error: UnfoldError::WrongOrinv, .. }) => {}
         other => panic!("{other:?}"),
@@ -306,7 +321,7 @@ fn scattered_files_keep_their_orinv_beside_the_first() {
     let paths = [put(&a, "x.txt", chapter(1)), put(&b, "y.txt", chapter(2))];
     let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
-    assert_eq!(folded.orinv, Some(a.join("a.orinv")));
+    assert_eq!(orinv_of(&folded), Some(a.join("a.orinv")));
     let second = std::fs::read_to_string(&folded.written[1]).unwrap();
     assert!(
         second.starts_with("=== orimoji 3 text base64url orinv=../a/a.orinv unit="),
@@ -315,7 +330,7 @@ fn scattered_files_keep_their_orinv_beside_the_first() {
     let elsewhere = dir.join("units");
     let how = Fold { orinv_dir: Some(elsewhere.clone()), ..how };
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
-    assert_eq!(folded.orinv, Some(elsewhere.join("a.orinv")), "there, still named after a");
+    assert_eq!(orinv_of(&folded), Some(elsewhere.join("a.orinv")), "there, still named after a");
     let back = files::unfold_files(&folded.written, None, None, &Output::Suffix(".ori".into()));
     assert_eq!(back.unwrap(), paths);
     std::fs::remove_dir_all(dir).unwrap();
@@ -335,7 +350,7 @@ fn an_orinv_other_files_need_is_kept_and_a_file_can_join_its_set() {
     let first = [write("a.txt", &chapter(1)), write("b.txt", &chapter(2))];
     let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&first, &how, &Output::default()).unwrap();
-    let orinv = folded.orinv.clone().unwrap();
+    let orinv = orinv_of(&folded).clone().unwrap();
     let unit = std::fs::read_to_string(&orinv).unwrap();
     let others = [write("c.txt", &chapter(3)), write("d.txt", &chapter(4))];
     match files::fold_files(&others, &how, &Output::default()) {
@@ -354,7 +369,7 @@ fn an_orinv_other_files_need_is_kept_and_a_file_can_join_its_set() {
     // A fifth joins them, keeping their unit: the .orinv is untouched.
     let fifth = write("e.txt", &chapter(5));
     let joined = files::fold_files_like(&[&fifth], &orinv, &how, &Output::default()).unwrap();
-    assert_eq!(joined.orinv.as_ref(), Some(&orinv));
+    assert_eq!(orinv_of(&joined).as_ref(), Some(&orinv));
     assert_eq!(std::fs::read_to_string(&orinv).unwrap(), unit);
     std::fs::remove_file(&fifth).unwrap();
     files::unfold_files(&joined.written, None, None, &Output::default()).unwrap();
@@ -372,7 +387,7 @@ fn files_of_other_squeezes_keep_each_its_own_index_inside() {
     std::fs::write(&paths[1], rows(1000)).unwrap();
     let how = Fold::new(Squeeze::Table(TableOptions::default()), Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
-    assert_eq!(folded.orinv, None);
+    assert_eq!(orinv_of(&folded), None);
     for written in &folded.written {
         let text = std::fs::read_to_string(written).unwrap();
         assert!(text.starts_with("=== orimoji 2 table base64url index="), "{text}");
@@ -382,5 +397,80 @@ fn files_of_other_squeezes_keep_each_its_own_index_inside() {
     }
     files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
     assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), rows(1000));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two chapters and two drawings, given together: the chapters share an `.orinv`, their common
+/// key, and each drawing folds alone into an `.ori` of its own.
+#[test]
+fn two_chapters_share_an_orinv_and_two_drawings_fold_alone() {
+    let dir = scratch("two-and-two");
+    let paths = [
+        put(&dir, "genesis-1.txt", chapter(1)),
+        put(&dir, "genesis-2.txt", chapter(2)),
+        put(&dir, "miku.txt", example("small_filled_blocks_miku.txt")),
+        put(&dir, "art.txt", example("long_ascii_anime_postergirl.txt")),
+    ];
+    let originals: Vec<Vec<u8>> = paths.iter().map(|path| std::fs::read(path).unwrap()).collect();
+    let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
+    let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
+    let name = dir.file_name().unwrap().to_string_lossy();
+    assert_eq!(folded.groups.len(), 1);
+    assert_eq!(folded.groups[0].orinv, dir.join(format!("{name}.orinv")));
+    assert_eq!(folded.groups[0].files, folded.written[..2]);
+    for drawing in &folded.written[2..] {
+        let text = std::fs::read_to_string(drawing).unwrap();
+        let whole = matches!(orimoji::ori::read(&text), Ok(orimoji::ori::OriFile::Whole { .. }));
+        assert!(whole, "{}: its unit inside it", drawing.display());
+    }
+    for path in &paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    for (path, bytes) in paths.iter().zip(&originals) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Files of two kinds in one folder get an `.orinv` each: the first group's named after the
+/// folder, the second's numbered after it. Folded again, the same `.orinv` files are kept, and
+/// every file unfolds with its own.
+#[test]
+fn files_of_two_kinds_get_an_orinv_each() {
+    let dir = scratch("two-kinds");
+    let listing = String::from_utf8(example("steam-games-excerpt.tsv")).unwrap();
+    let rows: Vec<&str> = listing.lines().collect();
+    let half = rows.len() / 2;
+    let mut paths: Vec<PathBuf> =
+        (1..=4).map(|n| put(&dir, &format!("genesis-{n}.txt"), chapter(n))).collect();
+    paths.push(put(&dir, "listing-1.tsv", rows[..half].join("\n") + "\n"));
+    paths.push(put(&dir, "listing-2.tsv", rows[half..].join("\n") + "\n"));
+    paths.push(put(&dir, "kirino.txt", example("small_braille_kirino.txt")));
+    let originals: Vec<Vec<u8>> = paths.iter().map(|path| std::fs::read(path).unwrap()).collect();
+    let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
+    let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
+    let name = dir.file_name().unwrap().to_string_lossy();
+    let orinvs: Vec<PathBuf> = folded.groups.iter().map(|group| group.orinv.clone()).collect();
+    assert_eq!(orinvs, [dir.join(format!("{name}.orinv")), dir.join(format!("{name}-2.orinv"))]);
+    assert_eq!(folded.groups[0].files, folded.written[..4]);
+    assert_eq!(folded.groups[1].files, folded.written[4..6]);
+    let second = std::fs::read_to_string(&folded.written[5]).unwrap();
+    let names = format!("=== orimoji 3 text base64url orinv={name}-2.orinv unit=");
+    assert!(second.starts_with(&names), "{second}");
+    let units: Vec<String> =
+        orinvs.iter().map(|orinv| std::fs::read_to_string(orinv).unwrap()).collect();
+    let again = files::fold_files(&paths, &how, &Output::default()).unwrap();
+    assert_eq!(again.groups, folded.groups);
+    for (orinv, unit) in orinvs.iter().zip(&units) {
+        assert_eq!(&std::fs::read_to_string(orinv).unwrap(), unit, "kept as it was");
+    }
+    for path in &paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    for (path, bytes) in paths.iter().zip(&originals) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

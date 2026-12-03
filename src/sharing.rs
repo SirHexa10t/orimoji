@@ -11,12 +11,13 @@
 //! Its own lines, shared and alone, and its unit alone are measured, folded; what it does to the
 //! others is estimated, from counts. The set's counts less its own are what the others spell
 //! without it, so each text is weighed against the others and never against a set it is part of:
-//! two texts with nothing in common don't each find the set half like them.
+//! two texts with nothing in common don't each find the set half like them. Which texts form a set
+//! at all, the graph of [`crate::graph`] proposes.
 
 use crate::alphabet::Alphabet;
 use crate::escape::escape;
 use crate::squeeze::text::{Tally, worth_a_symbol};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 /// A set of texts folded together, as the estimate needs it.
 pub(crate) struct Set<'a> {
@@ -41,7 +42,7 @@ pub(crate) fn savings(
 ) -> Vec<f64> {
     let tallies: Vec<Tally<'_>> =
         set.texts.iter().map(|text| Tally::of(text, &set.known)).collect();
-    let mut all: HashMap<&str, u64> = HashMap::new();
+    let mut all: BTreeMap<&str, u64> = BTreeMap::new();
     let (mut runs, mut ends) = (0u64, 0u64);
     for tally in &tallies {
         for (&unit, &count) in &tally.units {

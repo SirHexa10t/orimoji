@@ -714,6 +714,19 @@ fn golomb_bits(value: u64, k: u32) -> u64 {
     gamma_bits((value >> k) + 1) as u64 + k as u64
 }
 
+/// How often each word and escape of `text` comes, as [`known_tokens`] counts them: those that
+/// could be worth a symbol of their own.
+pub(crate) fn tokens(text: &str) -> BTreeMap<&str, u64> {
+    let mut tokens = BTreeMap::new();
+    for line in text.split('\n') {
+        let words = line.split(|c: char| !wordy(c)).filter(|word| word.chars().nth(1).is_some());
+        for token in csi_tokens(line).chain(words) {
+            *tokens.entry(token).or_default() += 1;
+        }
+    }
+    tokens
+}
+
 /// The words and escapes in `strings` worth a symbol of their own, if asked to index at all.
 fn known_tokens<'a>(
     strings: impl Iterator<Item = &'a str>,
@@ -803,7 +816,7 @@ fn units(text: &str, known: impl Fn(&str) -> bool) -> Vec<&str> {
 /// their code is told by taking its tally from all of theirs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tally<'a> {
-    pub(crate) units: HashMap<&'a str, u64>,
+    pub(crate) units: BTreeMap<&'a str, u64>,
     pub(crate) runs: u64,
     pub(crate) ends: u64,
 }

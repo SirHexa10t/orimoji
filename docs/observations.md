@@ -311,19 +311,38 @@ the book's own `.ori`, 119,318 bytes, and the 50 headers.
 
 ### Together where it pays
 
-Given together, files now fold together only where that takes less (`parts::fold_grouped`): each
-file is weighed against the others, what it would save the whole by leaving estimated from counts,
-and the folds decide between every file alone, all of them together, and each set the estimates
-propose. In bytes, as `.ori` files and an `.orinv`
-(`cargo run --release --example folded_together -- FILE…`):
+Given together, files now fold together only where that takes less (`parts::fold_grouped`), in as
+many groups as have enough in common: a graph proposes the groups, joining two files where their
+keys (the characters their tables would spell, and the words their indexes would list, as sets of
+bits ANDed) share a quarter of all the keys the two have, a group being a connected component; and
+the folds decide, within each group, which files keep to it. In bytes, as `.ori` files and
+`.orinv` files (`cargo run --release --example folded_together -- FILE…`):
 
-| Files given together | All together | Each alone | As folded | Weighing | Together alone |
+| Files given together | All together | Each alone | As folded | Grouping | Together alone |
 |---|--:|--:|--:|--:|--:|
-| Genesis's 50 chapters | 124,055 | 152,442 | 124,055, all sharing | 69 ms | 30 ms |
-| Three drawings | 6,158 | 5,449 | 5,449, each alone | 5 ms | |
-| Eight chapters and two drawings | 24,687 | 24,511 | 22,438, the chapters sharing | 19 ms | 7 ms |
-| 50 chapters, Kirino and the long drawing | 131,255 | 156,724 | 128,337, the chapters sharing | 116 ms | 41 ms |
-| `man bash`, licenses and orimoji's sources, 1.2 MB | 651,116 | 629,087 | 629,087, each alone | 634 ms | 247 ms |
+| Genesis's 50 chapters | 124,055 | 152,442 | 124,055, one group | 84 ms | 32 ms |
+| Three drawings | 6,158 | 5,449 | 5,449, each alone | 2 ms | 2 ms |
+| Two chapters, Kirino and Miku | 7,632 | 6,987 | 6,825, the chapters a group | 5 ms | 2 ms |
+| Eight chapters and two drawings | 24,687 | 24,511 | 22,438, the chapters a group | 13 ms | 7 ms |
+| Four chapters, the listing in halves, Kirino | 65,719 | 64,883 | 62,937, two groups | 41 ms | 21 ms |
+| The 50 chapters, the listing in halves, two drawings | 194,489 | 210,787 | 180,942, two groups | 127 ms | 51 ms |
+| `man bash`, licenses and orimoji's sources, 1.2 MB | 651,116 | 629,087 | 629,087, each alone | 449 ms | 259 ms |
+
+Where the files are of two kinds, as in the fifth and sixth rows, all together takes more than each
+alone, and two groups less than either. On the last row the graph joins `man bash` and the
+licenses, a little more than a quarter of their keys shared, and folding them together shows they
+take less alone. Pieces of one drawing don't group either: Miku's halves take 1,313 bytes together
+against 1,292 apart, and the long drawing's quarters 4,149 against 4,039, each piece too small for
+the unit it would share to pay for the header naming it; where the listing's halves take 52,585
+together against 53,871 apart.
+
+The graph's keys separate the kinds with room to spare. Among Genesis's chapters, the listing's
+halves and two drawings, the weakest link that still holds all 50 chapters in one component shares
+37% of the two chapters' keys, and the strongest between a chapter and anything else, a half of the
+listing, 17%; the drawings share next to nothing with anyone. A text made to join the two kinds,
+fifteen lines of a chapter and sixty rows of the listing, makes them one component; folded, the
+chapters still keep to one group and the listing's halves to another, and the text itself folds
+alone.
 
 The estimate against folding: what the set takes, less what the rest take together and the file
 alone, as folded, for each file (parts only, no headers):

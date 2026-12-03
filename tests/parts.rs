@@ -416,9 +416,8 @@ fn grouped_back(grouped: &parts::Grouped, alphabet: Alphabet) -> Vec<String> {
         .texts
         .iter()
         .map(|member| match member {
-            parts::Member::Sharing(lines) => {
-                let unit = grouped.shared.as_ref().expect("a unit to share");
-                parts::unfold(lines, unit, alphabet, ROOM).expect("unfolds")
+            parts::Member::Sharing { group, lines } => {
+                parts::unfold(lines, &grouped.units[*group], alphabet, ROOM).expect("unfolds")
             }
             parts::Member::Alone(folded) => back(folded, alphabet).expect("unfolds"),
         })
@@ -427,7 +426,7 @@ fn grouped_back(grouped: &parts::Grouped, alphabet: Alphabet) -> Vec<String> {
 
 /// Which texts of a grouped fold share.
 fn sharing(grouped: &parts::Grouped) -> Vec<bool> {
-    grouped.texts.iter().map(|member| matches!(member, parts::Member::Sharing(_))).collect()
+    grouped.texts.iter().map(|member| matches!(member, parts::Member::Sharing { .. })).collect()
 }
 
 /// Texts that spell alike share one unit; texts unlike each other fold each alone, as `fold`
@@ -448,7 +447,7 @@ fn texts_fold_together_where_that_takes_less_and_alone_where_it_does_not() {
     ] {
         let grouped = parts::fold_grouped(texts, alphabet, true, none);
         assert_eq!(sharing(&grouped), expected);
-        assert_eq!(grouped.shared.is_some(), expected.contains(&true));
+        assert_eq!(grouped.units.len(), usize::from(expected.contains(&true)));
         assert_eq!(&grouped_back(&grouped, alphabet), texts);
         let together = parts::fold_together(texts, alphabet, true).size();
         let alone: usize = texts.iter().map(|text| parts::fold(text, alphabet, true).size()).sum();
@@ -469,13 +468,13 @@ fn what_keeping_a_text_costs_is_weighed_too() {
     let alphabet = Alphabet::Base64Url;
     let texts = [chapter(1), chapter(2)];
     let free = parts::fold_grouped(&texts, alphabet, true, parts::Overheads::default());
-    assert!(free.shared.is_some(), "with nothing else to pay, two chapters share");
+    assert_eq!(free.units.len(), 1, "with nothing else to pay, two chapters share");
     let saved = parts::fold(&texts[0], alphabet, true).size()
         + parts::fold(&texts[1], alphabet, true).size()
         - free.size(parts::Overheads::default());
     let costly = parts::Overheads { alone: 0, sharing: saved, shared_unit: 0 };
     let grouped = parts::fold_grouped(&texts, alphabet, true, costly);
-    assert_eq!(grouped.shared, None, "a header of {saved} bytes a text eats it");
+    assert!(grouped.units.is_empty(), "a header of {saved} bytes a text eats it");
 }
 
 /// No text folds into nothing, and one text alone.
@@ -483,8 +482,68 @@ fn what_keeping_a_text_costs_is_weighed_too() {
 fn no_text_and_one_text_are_grouped_as_nothing_and_alone() {
     let none: [&str; 0] = [];
     let grouped = parts::fold_grouped(&none, Alphabet::Base64Url, true, Default::default());
-    assert_eq!((grouped.shared, grouped.texts.len()), (None, 0));
+    assert_eq!((grouped.units.len(), grouped.texts.len()), (0, 0));
     let one = parts::fold_grouped(&[chapter(1)], Alphabet::Base64Url, true, Default::default());
     let alone = parts::fold(&chapter(1), Alphabet::Base64Url, true);
     assert_eq!(one.texts, [parts::Member::Alone(alone)]);
+}
+
+/// The listing, cut in two halves of its rows.
+fn listing_halves() -> [String; 2] {
+    let listing = example("steam-games-excerpt.tsv");
+    let rows: Vec<&str> = listing.lines().collect();
+    let half = rows.len() / 2;
+    [rows[..half].join("\n") + "\n", rows[half..].join("\n") + "\n"]
+}
+
+/// Each text's group, by its place among the units, or `None` for a text folded alone.
+fn groups_of(grouped: &parts::Grouped) -> Vec<Option<usize>> {
+    grouped
+        .texts
+        .iter()
+        .map(|member| match member {
+            parts::Member::Sharing { group, .. } => Some(*group),
+            parts::Member::Alone(_) => None,
+        })
+        .collect()
+}
+
+/// Two chapters of Genesis and two drawings: the chapters share one unit, a key of their own, and
+/// each drawing folds alone, with its own. Every text comes back.
+#[test]
+fn two_chapters_share_a_unit_and_two_drawings_fold_alone() {
+    let alphabet = Alphabet::Base64Url;
+    let art = drawings();
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        let texts = [chapter(1), chapter(2), art[a].clone(), art[b].clone()];
+        let grouped = parts::fold_grouped(&texts, alphabet, true, parts::Overheads::default());
+        assert_eq!(groups_of(&grouped), [Some(0), Some(0), None, None], "drawings {a} and {b}");
+        assert_eq!(grouped.units.len(), 1);
+        assert_eq!(grouped_back(&grouped, alphabet), texts);
+    }
+}
+
+/// Texts of two kinds, among others, fold into a group each, with a unit each: four chapters of
+/// Genesis, and the two halves of the listing; a drawing among them folds alone. Grouped so, they
+/// take less than together, alone, or the chapters and the halves in one group.
+#[test]
+fn texts_of_two_kinds_fold_into_a_group_each() {
+    let alphabet = Alphabet::Base64Url;
+    let none = parts::Overheads::default();
+    let [first, second] = listing_halves();
+    let mut texts: Vec<String> = (1..=4).map(chapter).collect();
+    texts.extend([first, second, example("small_braille_kirino.txt")]);
+    let grouped = parts::fold_grouped(&texts, alphabet, true, none);
+    let expected = [Some(0), Some(0), Some(0), Some(0), Some(1), Some(1), None];
+    assert_eq!(groups_of(&grouped), expected);
+    assert_eq!(grouped.units.len(), 2);
+    assert_ne!(grouped.units[0], grouped.units[1]);
+    assert_eq!(grouped_back(&grouped, alphabet), texts);
+    let together = parts::fold_together(&texts, alphabet, true).size();
+    let alone: usize = texts.iter().map(|text| parts::fold(text, alphabet, true).size()).sum();
+    let one_group = parts::fold_together(&texts[..6], alphabet, true).size()
+        + parts::fold(&texts[6], alphabet, true).size();
+    let size = grouped.size(none);
+    assert!(size < together && size < alone, "{size}: {together} together, {alone} alone");
+    assert!(size < one_group, "{size}: {one_group} in one group");
 }
