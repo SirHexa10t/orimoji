@@ -188,6 +188,43 @@ fn the_listing_is_folded_as_a_table_and_smaller_than_by_any_other_line_squeeze()
     assert!(table.text.lines().any(|line| line.starts_with(" # app_id")));
 }
 
+/// Tables kept readable go into a folded file, its index inside it, where they are text: an `.ori`
+/// folds its unit whole. Several files fold each alone, since a shared unit is folded whole too.
+#[test]
+fn readable_tables_fold_into_a_folded_file_not_an_ori() {
+    for (name, squeeze, line) in [
+        ("steam-games-excerpt.tsv", Squeeze::Table(TableOptions::default()), "column\t1\tdelta"),
+        ("small_filled_blocks_miku.txt", Squeeze::Text, "=== symbols ==="),
+    ] {
+        let input = example(name);
+        let how = Fold::new(squeeze, Alphabet::Base64Url).indexed();
+        assert!(orimoji::ori::is_ori(&orimoji::fold(&input, &how).unwrap().text), "{name}");
+        let readable = orimoji::fold(&input, &Fold { readable: true, ..how }).unwrap();
+        assert!(!orimoji::ori::is_ori(&readable.text), "{name}");
+        assert!(readable.text.starts_with("=== orimoji 2 "), "{name}: {}", &readable.text[..40]);
+        assert!(readable.text.lines().any(|text| text == line), "{name}: {line:?}");
+        assert_eq!(orimoji::unfold(&readable.text, None).unwrap(), input, "{name}");
+    }
+    let dir = scratch("readable");
+    let paths: Vec<std::path::PathBuf> = (1..=2)
+        .map(|n| {
+            let path = dir.join(format!("chapter-{n}.txt"));
+            std::fs::write(&path, example(&format!("biblical_text_multiple/chapter_0{n}.txt")))
+                .unwrap();
+            path
+        })
+        .collect();
+    let how = Fold { readable: true, ..Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed() };
+    let folded = orimoji::files::fold_files(&paths, &how, &Default::default()).unwrap();
+    assert!(folded.groups.is_empty(), "{:?}", folded.groups);
+    for (path, written) in paths.iter().zip(&folded.written) {
+        assert_eq!(written, &path.with_extension("txt.folded"));
+        let text = std::fs::read_to_string(written).unwrap();
+        assert!(text.contains("=== symbols ===") && !orimoji::ori::is_ori(&text));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn auto_gives_back_the_fold_of_the_squeeze_it_chose() {
     for (name, index) in [
@@ -204,10 +241,10 @@ fn auto_gives_back_the_fold_of_the_squeeze_it_chose() {
         assert!(!matches!(folded.squeeze, Squeeze::Auto(_)), "{name}: auto names its choice");
         let chosen = Fold { squeeze: folded.squeeze.clone(), ..auto.clone() };
         assert_eq!(folded, orimoji::fold(&input, &chosen).unwrap(), "{name}: the fold it made");
-        // The text squeeze folds into an .ori; any other, into a folded file, of format 2 if it
-        // keeps an index inside.
+        // The text and table squeezes fold into an .ori; any other, into a folded file, of format
+        // 2 if it keeps an index inside.
         let version = match (&folded.squeeze, folded.indexing.index()) {
-            (Squeeze::Text, _) => 3,
+            (Squeeze::Text | Squeeze::Table(_), _) => 3,
             (_, Some(_)) => 2,
             (_, None) => 1,
         };
@@ -224,22 +261,31 @@ fn auto_gives_back_the_fold_of_the_squeeze_it_chose() {
 }
 
 #[test]
-fn a_fold_keeping_the_tables_changes_only_the_lines_that_changed() {
+fn a_fold_with_an_earlier_folds_data_changes_only_the_lines_that_changed() {
     let listing = String::from_utf8(example("steam-games-excerpt.tsv")).unwrap();
     let mut rows: Vec<String> = listing.lines().map(str::to_string).collect();
     let row = rows.iter().position(|row| !row.starts_with('#')).unwrap() + 10;
-    rows[row] = rows[row].replacen("\t0\t", "\t11\t", 1);
-    rows.push("9999990\t0\t9\t100\t1\t2030-01-01\t7\t1\t1\t3\tY\t1\t1\t1\tqqq,zzz\t\t1,2\tÑew Ståudio\tÑew Ståudio\tA Game Nobody Listed".into());
+    rows[row] = rows[row].replacen("\tgame\t", "\tmusic\t", 1);
+    rows.push(
+        [
+            "9999990\tgame\tOverwhelmingly Positive\t100\t1\t2030-01-01\tWindows,macOS,Linux\t1\t1",
+            "Verified\tCompatible\tUnknown\tPlayable\tEnglish\tEnglish\tEnglish\tQqq,Zzz\t",
+            "Multi-player,Single-player\tÑew Ståudio\tÑew Ståudio\tA Game Nobody Listed",
+        ]
+        .join("\t"),
+    );
     let changed = rows.join("\n") + "\n";
     for squeeze in [Squeeze::Table(TableOptions::default()), Squeeze::Text] {
         let how = Fold::new(squeeze, Alphabet::Base64Url).indexed();
         let before = orimoji::fold(listing.as_bytes(), &how).unwrap();
         let index = before.indexing.index();
-        let after = orimoji::fold_keeping(changed.as_bytes(), &before.text, index, &how).unwrap();
+        let after =
+            orimoji::fold_using_data_of(changed.as_bytes(), &before.text, index, &how).unwrap();
         assert_eq!(orimoji::unfold(&after, index).unwrap(), changed.as_bytes());
         // Auto keeps the squeeze the earlier fold was made with.
         let auto = Fold { squeeze: Squeeze::Auto(TableOptions::default()), ..how.clone() };
-        let kept = orimoji::fold_keeping(changed.as_bytes(), &before.text, index, &auto).unwrap();
+        let kept =
+            orimoji::fold_using_data_of(changed.as_bytes(), &before.text, index, &auto).unwrap();
         assert_eq!(kept, after);
         let (old, new): (Vec<&str>, Vec<&str>) =
             (before.text.lines().collect(), after.lines().collect());
@@ -282,13 +328,14 @@ fn an_index_asked_for_but_not_worth_it_is_said_to_be_unneeded() {
 }
 
 /// Folded the old way, its index kept beside it, a text refuses to unfold without its index, or
-/// with another. Kept inside, it unfolds alone, and says it is format 2.
+/// with another. Kept inside, in its .ori, it unfolds alone.
 #[test]
 fn a_text_folded_with_an_index_refuses_to_unfold_without_it_or_with_another() {
     let listing = example("steam-games-excerpt.tsv");
     let how = Fold::new(Squeeze::Table(TableOptions::default()), Alphabet::Base64Url).indexed();
     let inside = orimoji::fold(&listing, &how).unwrap();
-    assert!(inside.text.starts_with("=== orimoji 2 table base64url index="));
+    assert!(inside.text.starts_with("=== orimoji 3 table base64url ===\n=== unit ===\n"));
+    assert!(inside.indexing.index().is_some(), "its tables list values");
     assert_eq!(orimoji::unfold(&inside.text, None).unwrap(), listing, "alone");
     let how = Fold { index_inside: false, ..how };
     let folded = orimoji::fold(&listing, &how).unwrap();
@@ -335,9 +382,30 @@ fn keeping_tables_from_another_squeeze_is_refused() {
     let before = orimoji::fold(text, &Fold::new(Squeeze::Text, Alphabet::Hex)).unwrap();
     let how = Fold::new(Squeeze::Table(TableOptions::default()), Alphabet::Hex);
     assert!(matches!(
-        orimoji::fold_keeping(text, &before.text, None, &how),
+        orimoji::fold_using_data_of(text, &before.text, None, &how),
         Err(FoldError::PreviousSqueeze(_))
     ));
+}
+
+/// An `.ori`'s unit is written in its alphabet, and so is a fold with it: another is refused, since
+/// which of the two was meant can't be known. A folded file's tables are text, which any alphabet
+/// writes.
+#[test]
+fn keeping_an_oris_unit_in_another_alphabet_is_refused() {
+    let listing = example("steam-games-excerpt.tsv");
+    let how = Fold::new(Squeeze::Table(TableOptions::default()), Alphabet::Base64Url);
+    let ori = orimoji::fold(&listing, &how).unwrap().text;
+    assert!(orimoji::ori::is_ori(&ori));
+    let cjk = Fold { alphabet: Alphabet::Cjk, ..how.clone() };
+    assert!(matches!(
+        orimoji::fold_using_data_of(&listing, &ori, None, &cjk),
+        Err(FoldError::PreviousAlphabet(Alphabet::Base64Url))
+    ));
+    assert_eq!(orimoji::fold_using_data_of(&listing, &ori, None, &how).unwrap(), ori);
+    let readable = orimoji::fold(&listing, &Fold { readable: true, ..how }).unwrap().text;
+    let after = orimoji::fold_using_data_of(&listing, &readable, None, &cjk).unwrap();
+    assert_eq!(orimoji::folded_with(&after).unwrap(), ("table".to_string(), Alphabet::Cjk));
+    assert_eq!(orimoji::unfold(&after, None).unwrap(), listing);
 }
 
 #[test]
@@ -478,7 +546,7 @@ fn a_fold_buffered_while_another_is_made_is_given_back_as_it_was() {
         // Auto's smallest so far waits through the others, then through the measurement.
         ("steam-games-excerpt.tsv", Squeeze::Auto(TableOptions::default()), true),
         ("small_filled_blocks_miku.txt", Squeeze::Auto(TableOptions::default()), false),
-        // An .ori wins, which weighs its own index: there is nothing to measure.
+        // The text squeeze's .ori wins, which weighs its own index: there is nothing to measure.
         ("small_filled_blocks_miku.txt", Squeeze::Auto(TableOptions::default()), true),
     ] {
         let input = example(name);
@@ -487,9 +555,9 @@ fn a_fold_buffered_while_another_is_made_is_given_back_as_it_was() {
         let held = Fold { buffer_past: usize::MAX, ..how.clone() };
         let buffered = Fold { buffer_past: 0, buffer_folder: Some(dir.clone()), ..how };
         let folded = orimoji::fold(&input, &buffered).unwrap();
-        match orimoji::ori::is_ori(&folded.text) {
-            true => assert_eq!(folded.judged, Judged::Weighed, "{name}"),
-            false => {
+        match orimoji::ori::kind_of(&folded.text) {
+            Some(orimoji::ori::Kind::Text) => assert_eq!(folded.judged, Judged::Weighed, "{name}"),
+            _ => {
                 assert!(
                     matches!(folded.judged, Judged::Measured { .. }),
                     "{name}: {:?}",

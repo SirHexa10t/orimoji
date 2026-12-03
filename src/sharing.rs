@@ -16,6 +16,8 @@
 
 use crate::alphabet::Alphabet;
 use crate::escape::escape;
+use crate::parallel;
+use crate::squeeze::scan::Known;
 use crate::squeeze::text::{Tally, worth_a_symbol};
 use std::collections::{BTreeMap, HashSet};
 
@@ -40,8 +42,9 @@ pub(crate) fn savings(
     sharing: usize,
     alphabet: Alphabet,
 ) -> Vec<f64> {
-    let tallies: Vec<Tally<'_>> =
-        set.texts.iter().map(|text| Tally::of(text, &set.known)).collect();
+    // Each text tallied on its own, all at once.
+    let known = Known::new(set.known.iter().copied());
+    let tallies: Vec<Tally<'_>> = parallel::map(&set.texts, |text| Tally::of(text, &known));
     let mut all: BTreeMap<&str, u64> = BTreeMap::new();
     let (mut runs, mut ends) = (0u64, 0u64);
     for tally in &tallies {

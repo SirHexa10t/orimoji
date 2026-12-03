@@ -114,7 +114,7 @@ fn kept_parts_fold_the_lines_that_did_not_change_the_same() {
             lines[3].push_str("白猫 and more");
             lines.insert(5, "a new line".to_string());
             let changed = lines.join("\n");
-            let lines_kept = parts::fold_keeping(&changed, &before.unit, Alphabet::Base64Url);
+            let lines_kept = parts::fold_using_data_of(&changed, &before.unit, Alphabet::Base64Url);
             let kept = Parts { lines: lines_kept.unwrap(), unit: before.unit.clone() };
             let differ: Vec<usize> = (0..lines.len())
                 .filter(|&at| {
@@ -172,7 +172,7 @@ fn parts_that_dont_belong_together_are_refused() {
     assert_eq!(read, Ok(drawings[2].clone()), "grown at its end");
     // And keeping the code of parts that don't fit is refused the same way.
     assert!(
-        parts::fold_keeping(
+        parts::fold_using_data_of(
             "x",
             &Unit { table: b.unit.table.clone(), ..a.unit.clone() },
             Alphabet::Base64Url

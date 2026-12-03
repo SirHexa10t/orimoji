@@ -1,6 +1,6 @@
 //! What can go wrong folding and unfolding. Lines are counted from 1, in the folded file.
 
-use crate::alphabet::AlphabetError;
+use crate::alphabet::{Alphabet, AlphabetError};
 use std::fmt;
 
 /// Why something couldn't be folded.
@@ -17,6 +17,9 @@ pub enum FoldError {
     Previous(UnfoldError),
     /// The fold to keep tables from was squeezed another way, which has other tables or none.
     PreviousSqueeze(String),
+    /// The fold to keep tables from keeps them in a unit, written in this alphabet, which a fold
+    /// with it is written in too; another was asked for.
+    PreviousAlphabet(Alphabet),
     /// This build has no zstd.
     NoZstd,
     /// A compressor failed.
@@ -43,6 +46,11 @@ impl fmt::Display for FoldError {
                     "the fold to keep tables from was squeezed with {squeeze}, not this squeeze"
                 )
             }
+            FoldError::PreviousAlphabet(alphabet) => write!(
+                f,
+                "the fold to keep tables from is in {alphabet}, which a fold with its unit is \
+                 written in, not in this alphabet"
+            ),
             FoldError::NoZstd => write!(f, "this build of orimoji has no zstd"),
             FoldError::Compressor(why) => write!(f, "the compressor failed: {why}"),
             FoldError::OutOfTime => write!(f, "the measurement ran out of time"),

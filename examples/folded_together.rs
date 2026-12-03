@@ -13,6 +13,9 @@ use orimoji::parts::{self, Member};
 use orimoji::{Alphabet, ori};
 use std::path::Path;
 
+/// The kind of `.ori` the text squeeze writes, which all of these are.
+const TEXT: ori::Kind = ori::Kind::Text;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths: Vec<String> = std::env::args().skip(1).collect();
     if paths.is_empty() {
@@ -43,25 +46,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = std::time::Instant::now();
     let together = parts::fold_together(&texts, alphabet, true);
     let together_took = start.elapsed();
-    let together_size = ori::unit_file(&together.unit, alphabet).len()
+    let together_size = ori::unit_file(TEXT, &together.unit, alphabet).len()
         + together
             .lines
             .iter()
-            .map(|lines| ori::apart(lines, &name, &together.unit, alphabet).len())
+            .map(|lines| ori::apart(TEXT, lines, &name, &together.unit, alphabet).len())
             .sum::<usize>();
     let alone: Vec<usize> = texts
         .iter()
         .map(|text| {
             let folded = parts::fold(text, alphabet, true);
-            ori::whole(&folded.lines, &folded.unit, alphabet).len()
+            ori::whole(TEXT, &folded.lines, &folded.unit, alphabet).len()
         })
         .collect();
 
     let start = std::time::Instant::now();
     let overheads = orimoji::parts::Overheads {
-        alone: ori::whole(&[], &together.unit, alphabet).len() - together.unit.size(),
-        sharing: ori::apart(&[], &name, &together.unit, alphabet).len(),
-        shared_unit: ori::unit_file(&together.unit, alphabet).len() - together.unit.size(),
+        alone: ori::whole(TEXT, &[], &together.unit, alphabet).len() - together.unit.size(),
+        sharing: ori::apart(TEXT, &[], &name, &together.unit, alphabet).len(),
+        shared_unit: ori::unit_file(TEXT, &together.unit, alphabet).len() - together.unit.size(),
     };
     let grouped = parts::fold_grouped(&texts, alphabet, true, overheads);
     let took = start.elapsed();
@@ -73,16 +76,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let mut grouped_size: usize =
-        grouped.units.iter().map(|unit| ori::unit_file(unit, alphabet).len()).sum();
+        grouped.units.iter().map(|unit| ori::unit_file(TEXT, unit, alphabet).len()).sum();
     for ((path, member), alone) in paths.iter().zip(&grouped.texts).zip(&alone) {
         let file = path.rsplit('/').next().unwrap_or(path);
         let (way, size) = match member {
             Member::Sharing { group, lines } => {
-                let file = ori::apart(lines, &names[*group], &grouped.units[*group], alphabet);
+                let file =
+                    ori::apart(TEXT, lines, &names[*group], &grouped.units[*group], alphabet);
                 (format!("in {}", names[*group]), file.len())
             }
             Member::Alone(folded) => {
-                ("alone".to_string(), ori::whole(&folded.lines, &folded.unit, alphabet).len())
+                ("alone".to_string(), ori::whole(TEXT, &folded.lines, &folded.unit, alphabet).len())
             }
         };
         grouped_size += size;

@@ -12,8 +12,10 @@
 //!
 //! The graph only proposes: [`crate::parts::fold_grouped`] weighs each group by folding.
 
-use crate::squeeze::text::{Tally, tokens, worth_a_symbol};
-use std::collections::{BTreeMap, HashSet};
+use crate::parallel;
+use crate::squeeze::scan::{Known, Read, Tokens};
+use crate::squeeze::text::Tally;
+use std::collections::BTreeMap;
 
 /// A set of keys, as bits: key `k` is bit `k % 64` of word `k / 64`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,14 +92,11 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
-    /// The graph of `texts`, of their words and escapes too if they may `index`.
-    pub(crate) fn of(texts: &[&str], index: bool) -> Self {
-        let tallies: Vec<Tally<'_>> =
-            texts.iter().map(|text| Tally::of(text, &HashSet::new())).collect();
-        let counts: Vec<BTreeMap<&str, u64>> = match index {
-            true => texts.iter().map(|text| tokens(text)).collect(),
-            false => vec![BTreeMap::new(); texts.len()],
-        };
+    /// The graph of the texts read into `reads` (see [`Read::each`]): of their words and escapes
+    /// too, where they were counted, as they are where the texts may index.
+    pub(crate) fn of(reads: &[Read<'_>]) -> Self {
+        let tallies: Vec<Tally<'_>> = reads.iter().map(|read| Tally::read(&read.scan)).collect();
+        let counts: Vec<&Tokens<'_>> = reads.iter().map(|read| &read.tokens).collect();
         // Every key of any text, numbered: characters, and words worth a symbol among all.
         let mut chars: BTreeMap<&str, usize> = BTreeMap::new();
         for tally in &tallies {
@@ -106,18 +105,7 @@ impl Graph {
                 chars.entry(unit).or_insert(next);
             }
         }
-        let mut all: BTreeMap<&str, u64> = BTreeMap::new();
-        for text in &counts {
-            for (&token, &count) in text {
-                *all.entry(token).or_default() += count;
-            }
-        }
-        let words: BTreeMap<&str, usize> = all
-            .into_iter()
-            .filter(|&(token, count)| worth_a_symbol(token, count))
-            .enumerate()
-            .map(|(number, (token, _))| (token, number))
-            .collect();
+        let words = Known::worth(&Tokens::sum(&counts));
         let table = tallies
             .iter()
             .map(|tally| {
@@ -131,18 +119,16 @@ impl Graph {
                 keys
             })
             .collect();
-        let index = counts
-            .iter()
-            .map(|text| {
-                let mut keys = Keys::with_room(words.len());
-                for (token, &count) in text {
-                    if let (Some(&number), true) = (words.get(token), count >= WORD_COUNT) {
-                        keys.insert(number);
-                    }
+        let many: usize = counts.iter().map(|text| text.len()).sum();
+        let index = parallel::map_if(many >= parallel::WORTH_SPREADING, &counts, |text| {
+            let mut keys = Keys::with_room(words.len());
+            for (token, count) in text.iter() {
+                if let (Some(number), true) = (words.get(token), count >= WORD_COUNT) {
+                    keys.insert(number as usize);
                 }
-                keys
-            })
-            .collect();
+            }
+            keys
+        });
         Self { table, index }
     }
 
@@ -189,7 +175,7 @@ mod tests {
     fn groups_of(texts: &[String]) -> Vec<Vec<usize>> {
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let all: Vec<usize> = (0..texts.len()).collect();
-        Graph::of(&texts, true).groups(&all)
+        Graph::of(&Read::each(&texts, true)).groups(&all)
     }
 
     /// What two sets of keys share is the two ANDed, counted.

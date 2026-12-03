@@ -1,15 +1,17 @@
 //! What each squeeze and alphabet makes of an input: characters, bytes, screen width, and the bytes
 //! git would store for it, since git keeps every object zlib-compressed. Each fold is measured as
-//! orimoji writes it: the text squeeze's as an `.ori`, its unit inside; any other's as a folded
-//! file, its index inside. `orimoji measure` prints it; the tables in docs/observations.md were
-//! made the same way, though the older of them with the index kept beside the folded text, and
-//! the text squeeze's as a folded file.
+//! orimoji writes it: the text and table squeezes' as an `.ori`, its unit inside; any other's as a
+//! folded file, its index inside. `orimoji measure` prints it; the tables in docs/observations.md
+//! were made the same way, though the older of them with the index kept beside the folded text,
+//! and the text and table squeezes' as folded files.
 
 use crate::alphabet::Alphabet;
 use crate::deadline::Deadline;
+use crate::error::FoldError;
 use crate::index::Index;
-use crate::squeeze::{self, Squeeze, TableOptions};
-use crate::{ori, parts};
+use crate::ori;
+use crate::parts::{self, Unit};
+use crate::squeeze::{self, Squeeze, TableOptions, table};
 use std::collections::BTreeSet;
 
 /// One fold of the input, measured.
@@ -67,12 +69,13 @@ pub fn measure(input: &[u8], alphabets: &[Alphabet]) -> Vec<Measurement> {
     for squeeze in squeezes(input) {
         let indexing: &[bool] = if squeeze.has_tables() { &[false, true] } else { &[false] };
         for &index in indexing {
-            if squeeze == Squeeze::Text {
-                // An .ori, as the text squeeze writes one; allowed to index, it weighs both ways.
+            if let Some(kind) = ori::Kind::of(&squeeze) {
+                // An .ori, as the text and table squeezes write one; allowed to index, the text
+                // squeeze weighs both ways.
                 let Ok(text) = std::str::from_utf8(input) else { continue };
-                for &alphabet in alphabets {
-                    let folded = parts::fold(text, alphabet, index);
-                    let file = ori::whole(&folded.lines, &folded.unit, alphabet);
+                let Ok(folds) = alone_in_each(text, &squeeze, index, alphabets) else { continue };
+                for (&alphabet, (unit, lines)) in alphabets.iter().zip(folds) {
+                    let file = ori::whole(kind, &lines, &unit, alphabet);
                     let squeeze = Some(squeeze.clone());
                     out.push(Measurement::of(file.as_bytes(), squeeze, index, Some(alphabet)));
                 }
@@ -102,6 +105,26 @@ pub fn measure(input: &[u8], alphabets: &[Alphabet]) -> Vec<Measurement> {
         }
     }
     out
+}
+
+/// `text` folded alone by the text or the table squeeze into each of `alphabets`: its unit and its
+/// lines in each. A table's models are learnt once, for every alphabet.
+fn alone_in_each(
+    text: &str,
+    squeeze: &Squeeze,
+    index: bool,
+    alphabets: &[Alphabet],
+) -> Result<Vec<(Unit, Vec<String>)>, FoldError> {
+    match squeeze {
+        Squeeze::Table(options) => table::fold_alone_in_each(text, options, index, alphabets),
+        _ => Ok(alphabets
+            .iter()
+            .map(|&alphabet| {
+                let parts = parts::fold(text, alphabet, index);
+                (parts.unit, parts.lines)
+            })
+            .collect()),
+    }
 }
 
 /// The cells a terminal draws `text` in, roughly: two for East Asian wide characters and emoji,

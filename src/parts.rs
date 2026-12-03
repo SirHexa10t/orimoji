@@ -4,7 +4,7 @@
 //! paid, always together. The caller keeps the lines and the unit where it suits, the unit as one
 //! block, and gives both back to [`unfold`]. [`fold_together`] folds several texts with one unit,
 //! learnt over all of them; [`fold_grouped`] folds together only those that take less so, and each
-//! of the rest alone; and [`fold_keeping`] folds a text with a unit made before.
+//! of the rest alone; and [`fold_using_data_of`] folds a text with a unit made before.
 //!
 //! ```
 //! use orimoji::{Alphabet, parts};
@@ -42,13 +42,19 @@
 
 use crate::alphabet::Alphabet;
 use crate::bits::{BitReader, BitWriter, Bits};
+use crate::deadline::Deadline;
 use crate::error::{FoldError, UnfoldError};
 use crate::escape::{escape, unescape};
 use crate::graph::Graph;
 use crate::index::Index;
+use crate::ori::Kind;
+use crate::parallel;
 use crate::sharing;
+use crate::squeeze::TableOptions;
 use crate::squeeze::lengths::LengthsCode;
-use crate::squeeze::text::{Misread, TableChoices, TextCode};
+use crate::squeeze::scan::{Known, Read, Scan};
+use crate::squeeze::table;
+use crate::squeeze::text::{self, Misread, TableChoices, TextCode};
 use std::collections::HashSet;
 
 /// The parts' format, the first thing the choices say: an orimoji reads its own and every earlier
@@ -61,7 +67,9 @@ const FORMAT_BITS: u32 = 4;
 
 /// What a fold into parts needs to unfold its lines, kept as one: the choices the fold made, the
 /// code the lines are spelled in, and the index, when one paid. Any of the three lost, the lines
-/// can't be read, so the three are never kept apart.
+/// can't be read, so the three are never kept apart. (The table squeeze's unit, in its `.ori`
+/// files, is laid out the same: its choices, then its tables as its table, and no index, the
+/// values its columns list being in its tables; see [`crate::ori::Kind`].)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
     /// The choices the fold made, and the fingerprint that ties the unit together, as one line of
@@ -180,11 +188,38 @@ pub fn fold(input: &str, alphabet: Alphabet, index: bool) -> Parts {
 /// all, the index counted.
 pub fn fold_together<S: AsRef<str>>(inputs: &[S], alphabet: Alphabet, index: bool) -> Together {
     let inputs: Vec<&str> = inputs.iter().map(AsRef::as_ref).collect();
-    let plain = together_with(&inputs, alphabet, false);
-    if !index {
-        return plain;
+    let read = Read::of(&lines_of(&inputs), index, Deadline::NONE).expect("no deadline to pass");
+    together_read(&inputs, &read, alphabet, index)
+}
+
+/// The lines of `inputs`, one after another, the empty ones left out: what a code is learnt from.
+fn lines_of<'a>(inputs: &[&'a str]) -> Vec<&'a str> {
+    inputs.iter().flat_map(|input| input.split('\n')).filter(|line| !line.is_empty()).collect()
+}
+
+/// `inputs` folded together, as [`fold_together`] folds them, from `read`, what reading their
+/// lines read (see [`Read`]), their words and escapes counted if they may `index`.
+fn together_read(inputs: &[&str], read: &Read<'_>, alphabet: Alphabet, index: bool) -> Together {
+    // One read gives the fold without an index its units, and the fold with one the words and
+    // escapes it may spell as one symbol each; with none worth it, the two folds are one.
+    let known = match index {
+        true => Known::worth(&read.tokens),
+        false => Known::none(),
+    };
+    if known.is_empty() {
+        return together_with(inputs, &read.scan, false, alphabet);
     }
-    let indexed = together_with(&inputs, alphabet, true);
+    let strings = lines_of(inputs);
+    // Neither fold needs anything of the other, so both are made at once, unless they are small.
+    let bytes: usize = inputs.iter().map(|input| input.len()).sum();
+    let (plain, indexed) = parallel::both_if(
+        bytes >= parallel::CHUNK_BYTES,
+        || together_with(inputs, &read.scan, false, alphabet),
+        || {
+            let scan = text::read_indexed(&strings, &known, Deadline::NONE);
+            together_with(inputs, &scan.expect("no deadline to pass"), true, alphabet)
+        },
+    );
     match &indexed.unit.index {
         Some(_) if indexed.size() < plain.size() => indexed,
         _ => plain,
@@ -264,12 +299,19 @@ pub fn fold_grouped<S: AsRef<str>>(
     overheads: Overheads,
 ) -> Grouped {
     let texts: Vec<&str> = inputs.iter().map(AsRef::as_ref).collect();
-    let alone: Vec<Parts> = texts.iter().map(|text| fold(text, alphabet, index)).collect();
+    // Each text read once, all at once: for its fold alone, for the graph, and for every group it
+    // is weighed in.
+    let reads = Read::each(&texts, index);
+    let places: Vec<usize> = (0..texts.len()).collect();
+    let alone: Vec<Parts> = parallel::map(&places, |&at| {
+        let Together { mut lines, unit } = together_read(&[texts[at]], &reads[at], alphabet, index);
+        Parts { lines: lines.remove(0), unit }
+    });
     let sizes: Vec<usize> = alone.iter().map(|parts| parts.size() + overheads.alone).collect();
     let mut members: Vec<Member> = alone.into_iter().map(Member::Alone).collect();
     let mut units = Vec::new();
     for (group, (sharing, together)) in
-        groups(&texts, alphabet, index, overheads, &sizes).into_iter().enumerate()
+        groups(By::Text, &texts, &reads, alphabet, index, overheads, &sizes).into_iter().enumerate()
     {
         for (at, lines) in sharing.into_iter().zip(together.lines) {
             members[at] = Member::Sharing { group, lines };
@@ -279,32 +321,78 @@ pub fn fold_grouped<S: AsRef<str>>(
     Grouped { units, texts: members }
 }
 
-/// The groups of `texts` that fold together, each into a unit of its own, as [`fold_grouped`]
-/// groups them: each by its texts' places, with their fold together, the groups in the order of
-/// their first texts. `alone[i]` is what text `i` takes alone, everything keeping it costs
+/// How texts fold into parts, for grouping them: by the text squeeze, or by the table squeeze,
+/// reading them with these options.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum By<'a> {
+    Text,
+    Table(&'a TableOptions),
+}
+
+impl By<'_> {
+    /// The kind of unit its folds have.
+    pub(crate) fn kind(self) -> Kind {
+        match self {
+            By::Text => Kind::Text,
+            By::Table(_) => Kind::Table,
+        }
+    }
+
+    /// `texts` folded together, and what their unit spells as one symbol each, besides
+    /// characters: the text squeeze's index, or the values a table's models list. `None` where
+    /// they don't fold so, as texts with no row don't by the table squeeze. The text squeeze
+    /// learns its code from `reads`, what reading each text read, added up.
+    fn together(
+        self,
+        texts: &[&str],
+        reads: &[&Read<'_>],
+        alphabet: Alphabet,
+        index: bool,
+    ) -> Option<(Together, Vec<String>)> {
+        match self {
+            By::Text => {
+                let together = together_read(texts, &Read::sum(reads), alphabet, index);
+                let known = together.unit.index.iter().flat_map(Index::values).cloned().collect();
+                Some((together, known))
+            }
+            By::Table(options) => {
+                table::fold_together(texts, options, alphabet, index, Deadline::NONE).ok()
+            }
+        }
+    }
+}
+
+/// The groups of `texts` that fold together `by` a squeeze, each into a unit of its own, as
+/// [`fold_grouped`] groups them: each by its texts' places, with their fold together, the groups
+/// in the order of their first texts. `reads` is what reading each text read (see
+/// [`Read::each`]), and `alone[i]` what text `i` takes alone, everything keeping it costs
 /// included, however the caller would keep it alone.
 ///
 /// The graph of the texts proposes the groups (see [`crate::graph`]), and each is weighed by
 /// folding: those of its texts that take less alone leave it, and those turned away are grouped
 /// again among themselves, by the edges they keep. A text is so offered every group it is joined
 /// to, but one that weighed it and turned it away.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn groups(
+    by: By<'_>,
     texts: &[&str],
+    reads: &[Read<'_>],
     alphabet: Alphabet,
     index: bool,
     overheads: Overheads,
     alone: &[usize],
 ) -> Vec<(Vec<usize>, Together)> {
-    let graph = Graph::of(texts, index);
+    let graph = Graph::of(reads);
     let all: Vec<usize> = (0..texts.len()).collect();
     let mut waiting = graph.groups(&all);
     let mut found = Vec::new();
     while let Some(component) = waiting.pop() {
         let member_texts: Vec<&str> = component.iter().map(|&at| texts[at]).collect();
+        let member_reads: Vec<&Read<'_>> = component.iter().map(|&at| &reads[at]).collect();
         let member_alone: Vec<usize> = component.iter().map(|&at| alone[at]).collect();
         // Where none of them takes less together than alone, each folds alone.
         let Some((sharing, together)) =
-            group(&member_texts, alphabet, index, overheads, &member_alone)
+            group(by, &member_texts, &member_reads, alphabet, index, overheads, &member_alone)
         else {
             continue;
         };
@@ -318,11 +406,14 @@ pub(crate) fn groups(
     found
 }
 
-/// Which of `texts` fold together into one unit where that takes least, weighed by folding, and
-/// their fold together; `None` where each takes least alone, in `alone[i]` bytes, everything
-/// keeping it costs included.
+/// Which of `texts` fold together `by` a squeeze into one unit where that takes least, weighed by
+/// folding, and their fold together; `None` where each takes least alone, in `alone[i]` bytes,
+/// everything keeping it costs included. `reads` is what reading each text read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn group(
+    by: By<'_>,
     texts: &[&str],
+    reads: &[&Read<'_>],
     alphabet: Alphabet,
     index: bool,
     overheads: Overheads,
@@ -346,7 +437,10 @@ pub(crate) fn group(
             }
         }
         let members: Vec<&str> = sharing.iter().map(|&at| texts[at]).collect();
-        let together = fold_together(&members, alphabet, index);
+        let member_reads: Vec<&Read<'_>> = sharing.iter().map(|&at| reads[at]).collect();
+        let Some((together, known)) = by.together(&members, &member_reads, alphabet, index) else {
+            break;
+        };
         let apart: usize =
             (0..texts.len()).filter(|at| !sharing.contains(at)).map(|at| alone[at]).sum();
         let size =
@@ -362,8 +456,7 @@ pub(crate) fn group(
             }
         }
         let savings = {
-            let known: HashSet<&str> =
-                together.unit.index.iter().flat_map(Index::values).map(String::as_str).collect();
+            let known: HashSet<&str> = known.iter().map(String::as_str).collect();
             let set = sharing::Set {
                 texts: members,
                 known,
@@ -397,13 +490,13 @@ pub(crate) fn group(
 /// `input` folded with a `unit` made before: every line it shares with what that unit was made
 /// for folds to the same line, and the unit stays as it was. What its code lacks is spelled out
 /// instead, a little larger. Fold afresh now and then, to bring the unit up to date.
-pub fn fold_keeping(
+pub fn fold_using_data_of(
     input: &str,
     unit: &Unit,
     alphabet: Alphabet,
 ) -> Result<Vec<String>, FoldError> {
     let code = code_of(unit, alphabet).map_err(FoldError::Previous)?;
-    Ok(spelled(&code, input, alphabet))
+    Ok(spelled(&code, &[input], alphabet).remove(0))
 }
 
 /// What `lines` folded with `unit` hold, back in their text, joined by newlines. Refused if the
@@ -490,14 +583,12 @@ pub fn decisions(choices: &str, alphabet: Alphabet) -> Result<Decisions, UnfoldE
     })
 }
 
-/// `inputs` folded with one code learnt over all their lines, indexing if `index`.
-fn together_with(inputs: &[&str], alphabet: Alphabet, index: bool) -> Together {
-    let strings: Vec<&str> =
-        inputs.iter().flat_map(|input| input.split('\n')).filter(|line| !line.is_empty()).collect();
-    let code = TextCode::learn_for_parts(&strings, index);
+/// `inputs` folded with one code learnt over all their lines, as `scan` read them, indexing if
+/// `index`.
+fn together_with(inputs: &[&str], scan: &Scan<'_>, index: bool, alphabet: Alphabet) -> Together {
+    let code = TextCode::learnt_for_parts(scan);
     let unit = unit_of(&code, index, alphabet, code.table_choices());
-    let lines = inputs.iter().map(|input| spelled(&code, input, alphabet)).collect();
-    Together { lines, unit }
+    Together { lines: spelled(&code, inputs, alphabet), unit }
 }
 
 /// The unit of `code`: its choices, its table written as `table_choices` say, and, when `index`,
@@ -518,19 +609,22 @@ fn unit_of(code: &TextCode, index: bool, alphabet: Alphabet, table_choices: Tabl
     Unit { choices: Choices { fingerprint, ..choices }.write(alphabet), table, index }
 }
 
-/// Each line of `input` spelled in `code`, in `alphabet`; an empty line as an empty one.
-fn spelled(code: &TextCode, input: &str, alphabet: Alphabet) -> Vec<String> {
-    input
-        .split('\n')
-        .map(|line| match line.is_empty() {
-            true => String::new(),
-            false => {
-                let mut writer = BitWriter::new();
-                code.write(&mut writer, line);
-                alphabet.fold_bits(&writer.finish())
-            }
-        })
-        .collect()
+/// Each line of each of `inputs` spelled in `code`, in `alphabet`; an empty line as an empty one.
+/// The lines of all of them are spelled as one list, so that many small texts share the threads
+/// as one large one does.
+fn spelled(code: &TextCode, inputs: &[&str], alphabet: Alphabet) -> Vec<Vec<String>> {
+    let lines: Vec<Vec<&str>> = inputs.iter().map(|input| input.split('\n').collect()).collect();
+    let all: Vec<&str> = lines.iter().flatten().copied().collect();
+    let spelled = parallel::each_line(&all, Deadline::NONE, |line| match line.is_empty() {
+        true => String::new(),
+        false => {
+            let mut writer = BitWriter::new();
+            code.write(&mut writer, line);
+            alphabet.fold_bits(&writer.finish())
+        }
+    });
+    let mut spelled = spelled.expect("no deadline to pass").into_iter();
+    lines.iter().map(|lines| spelled.by_ref().take(lines.len()).collect()).collect()
 }
 
 /// The code `unit` holds, once its choices say its table and index are the ones they were made
@@ -714,7 +808,7 @@ mod tests {
                                 let table = TableChoices { lengths, step_bits };
                                 let code = learnt.clone().with_counts(k, coded);
                                 let unit = unit_of(&code, index, Alphabet::Base64Url, table);
-                                let lines = spelled(&code, &text, Alphabet::Base64Url);
+                                let lines = spelled(&code, &[&text], Alphabet::Base64Url).remove(0);
                                 let back = unfold(&lines, &unit, Alphabet::Base64Url, 1 << 24);
                                 assert_eq!(
                                     back.ok().as_ref(),
@@ -771,10 +865,10 @@ mod tests {
         }
         assert!(decisions(&choices(2, 1), Alphabet::Base64Url).is_ok(), "the ways it knows read");
     }
-    /// A text joined to texts of two kinds makes them one component of the graph: half a chapter
-    /// and a part of the listing, joined to the chapters and to the listing's halves. The folds
-    /// still find a group of each kind: the group weighed first turns the other kind away, and
-    /// those turned away group again among themselves, by the edges they keep.
+    /// A text joined to texts of two kinds makes them one component of the graph: one of the
+    /// chapters with eight rows of the listing, joined to that chapter and to the listing's halves.
+    /// The folds still find a group of each kind: the group weighed first turns the other kind
+    /// away, and those turned away group again among themselves, by the edges they keep.
     #[test]
     fn a_text_joined_to_two_kinds_leaves_a_group_of_each() {
         let example = |name: &str| {
@@ -785,15 +879,17 @@ mod tests {
         let listing = example("steam-games-excerpt.tsv");
         let rows: Vec<&str> = listing.lines().collect();
         let half = rows.len() / 2;
-        let fifth = chapter(5);
-        let bridge: Vec<&str> = fifth.lines().take(15).chain(rows[..60].iter().copied()).collect();
+        let first = rows.iter().position(|row| !row.starts_with('#')).expect("a row");
+        let fourth = chapter(4);
+        let eight = rows[first..first + 8].iter().copied();
+        let bridge: Vec<&str> = fourth.lines().chain(eight).collect();
         let mut texts: Vec<String> = (1..=4).map(chapter).collect();
         texts.push(rows[..half].join("\n") + "\n");
         texts.push(rows[half..].join("\n") + "\n");
         texts.push(bridge.join("\n") + "\n");
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let all: Vec<usize> = (0..texts.len()).collect();
-        let components = Graph::of(&refs, true).groups(&all);
+        let components = Graph::of(&Read::each(&refs, true)).groups(&all);
         assert_eq!((components.len(), &components[0]), (1, &all), "one component");
         let grouped = fold_grouped(&texts, Alphabet::Base64Url, true, Overheads::default());
         let group = |at: usize| match &grouped.texts[at] {

@@ -5,35 +5,43 @@ numbers behind them are in [observations.md](observations.md).
 
 ## Next
 
-- **Units for the other squeezes.** The unit rule is built for the text squeeze: a fold's choices,
-  code table and index are kept together, inside a file folded alone (`.ori`), or once in an
-  `.orinv` for files folded together, which name it and its fingerprint (see the README's
-  [Files folded together](../README.md#files-folded-together) and
-  [format.md](format.md#ori-and-orinv)). The other squeezes keep their index inside each folded file
-  (format 2), and fold files each on its own, each with tables of its own. The table squeeze's
-  column models, learnt over files folded together and kept once, would be its unit.
 - **Grouping in less time.** Grouping folds every file alone as well as each group together, and
-  together again for each set it tries: two to three times what folding them all together takes.
-  The graph and the estimate need only each file's counts; a fold alone is needed only for the
-  files of a group the estimate says might leave it, and for those in none.
+  together again for each set it tries: about twice what folding them all together takes, 0.7 s
+  against 0.3 for the listing's halves by the table squeeze, most of it those folds (0.28 s alone,
+  0.25 together). The graph and the estimate need only each file's counts; a fold alone is needed
+  only for the files of a group the estimate says might leave it, and for those in none. Tables are
+  weighed by the graph and the estimate of the text squeeze, reading their rows as text (0.11 s of
+  those 0.7): read as cells, as the table squeeze reads them, they would be nearer the folds.
 - **Splitting a component by its edges.** A component holding two kinds is split only by turning
   one away, file by file, as the folds find each takes less alone. Two kinds of about one size,
   each of which pays to share, could be kept as one group where two would take less. Cutting the
   weakest links first, while that leaves groups that pay, would find the kinds by the graph alone.
 - **The first format's way.** `Fold::index_inside` off, and `orimoji::fold_all` given several
-  inputs, still fold as the first two formats did: the text squeeze into a folded file, and an
-  index shared by texts that each have a code of their own, kept beside them or inside each.
+  inputs, still fold as the first two formats did: the text and table squeezes into folded files,
+  and an index shared by texts that each have a code or models of their own, kept beside them or
+  inside each.
   Nothing else writes so now, and folds of those formats still unfold. Kept for now.
 - **Stopping a losing fold early.** A fold weighed against a smaller one could stop as soon as its
   text outgrows it: the measurement without the index on the listing, or `auto`'s `pack`, which
-  makes 66 MB to lose to the table's 12.5 MB. The answer would be the same, sooner, though the
+  makes 192 MB to lose to the table's 13.4 MB. The answer would be the same, sooner, though the
   loser's size would no longer be known.
-- **A smaller working set.** At its peak a fold takes 4 to 7 times its input, most of it the
-  squeeze's models and the squeezed lines; the lines could be folded and freed one at a time.
-- **A smaller index.** The index is kept as plain text, a value a line: as it is in a unit, deflated
-  with the tables in a folded file. Genesis's 507 words take 3,411 of its `.orinv`'s 3,872 bytes;
-  deflated, 1,671. A unit could hold its index in a compact form of its own, its choices saying
-  so.
+- **A smaller working set.** At its peak a fold takes 2 to 8 times its input, `auto` 6 to 10,
+  most of it the squeeze's models and the squeezed lines; the lines could be folded and freed one
+  at a time. The command has glibc give back the large blocks a fold frees
+  ([observations.md](observations.md#memory)), but not what is free between blocks still in use:
+  on one thread, `auto --index` on the packed listing holds 290 MiB at its peak, with no more than
+  220 in use. In a probe, glibc's `malloc_trim` between the squeezes `auto` tries took that from
+  289 MiB to 257 on one thread, with blocks mapped from 128 KiB (on 32 threads, with glibc's own
+  sizes, it gave back next to nothing); but `auto` runs in the library, which leaves the allocator
+  to the program using it. An `.ori` is read into lines of its own before it unfolds, where a
+  folded file is read where it lies: unfolding the listing peaked at 142 MiB against 124 with
+  glibc's own sizes, and takes 0.46 s against 0.42.
+- **A smaller index.** The text squeeze's index is kept as plain text, a value a line: as it is in
+  a unit, deflated with the tables in a folded file. Genesis's 507 words take 3,411 of its
+  `.orinv`'s 3,872 bytes; deflated, 1,671. A unit could hold its index in a compact form of its
+  own, its choices saying so. The table squeeze's unit has no index: its values are written where
+  its tables list them, deflated with them, which measured smaller than a list kept apart, plain
+  or deflated on its own.
 - **Context.** Every symbol is coded on its own. Coding a tag by the tag before it, or a character
   by the one before, would shrink the listing's tag lists and names further. It costs a table for
   every context, which small texts can't afford, so it would be taken only where it pays, the
@@ -85,10 +93,19 @@ numbers behind them are in [observations.md](observations.md).
   unit would name the key rather than hold it. Folding one file, the key is as safe as the unit,
   kept by the same caller; files folded together would take it as a file, as they take their
   `.orinv`, and so would the command line, which never takes a unit or a key as text.
+- **pack's characters as its unit.** pack is the one other squeeze with a table, the characters a
+  file uses, a few bytes, which files folded together could share as the table squeeze's share
+  their models. Too small to be worth a unit yet.
 - **Measuring list by list.** A measured fold weighs the whole index against none. Trying lists one
   at a time (a column's, the spelling's) could keep the ones that pay and drop the rest.
 - **`auto`, measured every way.** Measuring, `auto` weighs the squeeze it chose without its index;
   it could weigh every candidate both ways instead, for about twice the time.
+- **Unfolding on every core.** The line squeezes fold on every core and unfold on one, so the
+  listing unfolds slower than it folds, in about 0.5 s against 0.3. A text's lines unfold each on
+  its own, as pack's do; deflate's lean on the lines above them as unfolded, so they unfold in
+  order. A table's rows hang on the numbers in the rows above, which a chunk can't know until
+  the chunks above it are read; but its bits read without them, so each chunk could be read twice,
+  as folding reads it: once for the numbers it leaves, then into text from the numbers above it.
 
 ## At the end
 

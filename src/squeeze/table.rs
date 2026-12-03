@@ -20,17 +20,27 @@
 //!
 //! Lines that aren't rows (comments, lines with another number of cells) are kept as they are,
 //! readable, behind a space, which no alphabet has.
+//!
+//! Its models are its unit (see [`crate::ori`]): kept with its rows in an `.ori`, or once in an
+//! `.orinv` for files folded together, learnt over all their rows. A unit is its choices and its
+//! tables as one line, deflated, each value a column or the spelling lists written where it is
+//! listed: kept together, a list of values apart from the tables, referred to by place, would only
+//! cost more.
 
-use super::text::TextCode;
+use super::text::{Misread, TextCode};
 use super::{Body, Kept, Line, Squeezed, Tables};
+use crate::alphabet::Alphabet;
 use crate::bits::{BitReader, BitWriter};
-use crate::container::{self, Folded, Line as FileLine};
+use crate::container::{self, Folded, Line as FileLine, TableLine};
 use crate::deadline::Deadline;
 use crate::error::{FoldError, UnfoldError};
 use crate::escape::{escape, unescape};
 use crate::huffman::{self, Decoder, Encoder};
 use crate::index::{Index, read_entry, write_entry};
-use std::collections::{HashMap, HashSet};
+use crate::parallel;
+use crate::parts::{Together, Unit};
+use std::collections::HashMap;
+use std::ops::Range;
 
 /// How a table squeeze reads its input.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,8 +64,9 @@ const CLASSES: usize = 66;
 const SPELL: usize = 65;
 /// What a body bit costs in bytes, the alphabet not yet known: a base64 character holds 6.
 const BYTES_PER_BIT: f64 = 1.0 / 6.0;
-/// What a spelled character is guessed to cost, before the spelling is learnt.
-const SPELL_BITS: f64 = 5.0;
+/// What a spelled character is guessed to cost, before the spelling is learnt: a whole number of
+/// bits, so that a column's guesses add up the same in any order.
+const SPELL_BITS: u64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -194,23 +205,42 @@ impl Column {
         track(unit, before);
     }
 
+    /// What [`Column::write_cell`] wrote, refused where the bits spell no cell, or where it would
+    /// come to more than `room` bytes, before those bytes are made.
     fn read_cell(
         &self,
         reader: &mut BitReader<'_>,
         above: &mut u64,
         spell: &TextCode,
-    ) -> Option<String> {
-        match self.list {
-            None => match self.read_unit(reader, above, spell)? {
-                Read::Unit(unit) => Some(unit),
-                Read::End => None,
-            },
-            Some(separator) => {
-                let (mut items, mut before) = (Vec::new(), 0);
-                while let Read::Unit(item) = self.read_unit(reader, &mut before, spell)? {
-                    items.push(item);
+        room: usize,
+    ) -> Result<String, Misread> {
+        let Some(separator) = self.list else {
+            return match self.read_unit(reader, above, spell, room)? {
+                Read::Unit(unit) => Ok(unit),
+                Read::End => Err(Misread::Corrupt),
+            };
+        };
+        let (mut cell, mut before, mut first) = (String::new(), 0, true);
+        loop {
+            // Every item but the first comes after a separator.
+            let joint = if first { 0 } else { separator.len_utf8() };
+            match self.read_unit(
+                reader,
+                &mut before,
+                spell,
+                room.saturating_sub(cell.len() + joint),
+            )? {
+                Read::End => return Ok(cell),
+                Read::Unit(item) if cell.len() + joint + item.len() > room => {
+                    return Err(Misread::TooLarge);
                 }
-                Some(items.join(&separator.to_string()))
+                Read::Unit(item) => {
+                    if !first {
+                        cell.push(separator);
+                    }
+                    cell.push_str(&item);
+                    first = false;
+                }
             }
         }
     }
@@ -220,29 +250,34 @@ impl Column {
         reader: &mut BitReader<'_>,
         before: &mut u64,
         spell: &TextCode,
-    ) -> Option<Read> {
+        room: usize,
+    ) -> Result<Read, Misread> {
         if let Some(values) = &self.values {
-            match &values.entries[values.decoder.read(reader)?] {
+            match &values.entries[values.decoder.read(reader).ok_or(Misread::Corrupt)?] {
+                Entry::Value(value) if value.len() > room => return Err(Misread::TooLarge),
                 Entry::Value(value) => {
                     track(value, before);
-                    return Some(Read::Unit(value.clone()));
+                    return Ok(Read::Unit(value.clone()));
                 }
-                Entry::End => return Some(Read::End),
+                Entry::End => return Ok(Read::End),
                 Entry::Esc => {}
             }
         }
         let unit = match &self.numbers {
-            None => spell.read(reader)?,
-            Some(numbers) => match numbers.read(reader)? {
-                Class::Spell => spell.read(reader)?,
+            None => spell.read_within(reader, room)?,
+            Some(numbers) => match numbers.read(reader).ok_or(Misread::Corrupt)? {
+                Class::Spell => spell.read_within(reader, room)?,
                 Class::Number(number) if self.kind == Kind::Delta => {
-                    unzigzag(number, *before)?.to_string()
+                    unzigzag(number, *before).ok_or(Misread::Corrupt)?.to_string()
                 }
                 Class::Number(number) => number.to_string(),
             },
         };
+        if unit.len() > room {
+            return Err(Misread::TooLarge);
+        }
         track(&unit, before);
-        Some(Read::Unit(unit))
+        Ok(Read::Unit(unit))
     }
 
     /// The units of `cell` this column spells out, as [`Column::write_cell`] would.
@@ -359,111 +394,216 @@ impl Costed {
 /// common values, as long as the list takes at most half the space it saves.
 #[cfg(test)]
 fn plan(cells: &[&str], index: bool) -> Plan {
-    plan_within(cells, index, Deadline::NONE).expect("no deadline to pass")
+    plan_within(&[cells], index, Deadline::NONE).expect("no deadline to pass")
 }
 
-/// [`plan`], giving up past `deadline`.
-fn plan_within(cells: &[&str], index: bool, deadline: Deadline) -> Result<Plan, FoldError> {
+/// [`plan`], for a column's cells read in parts (one after the other, in row order, as a table is
+/// read a chunk of rows at a time), giving up past `deadline`.
+fn plan_within(cells: &[&[&str]], index: bool, deadline: Deadline) -> Result<Plan, FoldError> {
+    let mut weighed = Vec::new();
+    for list in lists(cells) {
+        weighed.extend(weigh(cells, list, index, deadline)?);
+    }
+    Ok(cheapest(weighed))
+}
+
+/// The ways a column's cells may be split: whole, and into items by each of `,` and `;` that any
+/// cell holds.
+fn lists(cells: &[&[&str]]) -> Vec<Option<char>> {
+    let holds = |s| cells.iter().flat_map(|part| part.iter()).any(|cell| cell.contains(s));
     let mut lists = vec![None];
-    lists.extend(
-        [',', ';'].into_iter().filter(|&s| cells.iter().any(|cell| cell.contains(s))).map(Some),
-    );
+    lists.extend([',', ';'].into_iter().filter(|&s| holds(s)).map(Some));
+    lists
+}
+
+/// The models worth weighing for `cells` split by `list`, each with its cost, in the order they
+/// are weighed: by kind, a model that lists the column's common values before the one that
+/// doesn't, where it may `index` and the list takes at most half the space it saves. Given up past
+/// `deadline`.
+fn weigh(
+    cells: &[&[&str]],
+    list: Option<char>,
+    index: bool,
+    deadline: Deadline,
+) -> Result<Vec<Costed>, FoldError> {
+    let units = Units::of(cells, list);
+    let (total, numbers) = (units.total(), units.numbers());
+    let kinds = match total > 0 && numbers * 2 >= total {
+        true => &[Kind::Spell, Kind::Number, Kind::Delta][..],
+        false => &[Kind::Spell][..],
+    };
+    let mut weighed = Vec::new();
+    for &kind in kinds {
+        deadline.check()?;
+        let plain = units.evaluate(kind, &[]);
+        if index {
+            let dictionary = units.listable(kind);
+            if !dictionary.is_empty() {
+                let listed = units.evaluate(kind, &dictionary);
+                if listed.list <= (plain.body - listed.body) / 2.0 {
+                    weighed.push(listed);
+                }
+            }
+        }
+        weighed.push(plain);
+    }
+    Ok(weighed)
+}
+
+/// The cheapest of the models weighed, the first of those that cost the same.
+fn cheapest(weighed: impl IntoIterator<Item = Costed>) -> Plan {
     let mut best: Option<Costed> = None;
-    let mut consider = |costed: Costed| {
+    for costed in weighed {
         if best.as_ref().is_none_or(|least| costed.total() < least.total()) {
             best = Some(costed);
         }
-    };
-    for list in lists {
-        let (mut counts, mut total, mut numbers) = (HashMap::<&str, u64>::new(), 0u64, 0u64);
-        for &cell in cells {
-            for unit in units(cell, list) {
-                *counts.entry(unit).or_default() += 1;
-                total += 1;
-                numbers += number(unit).is_some() as u64;
-            }
-        }
-        let kinds = match total > 0 && numbers * 2 >= total {
-            true => &[Kind::Spell, Kind::Number, Kind::Delta][..],
-            false => &[Kind::Spell][..],
-        };
-        for &kind in kinds {
-            deadline.check()?;
-            let plain = evaluate(cells, list, kind, Vec::new());
-            if index {
-                let dictionary = listable(&counts, total, kind);
-                if !dictionary.is_empty() {
-                    let listed = evaluate(cells, list, kind, dictionary);
-                    if listed.list <= (plain.body - listed.body) / 2.0 {
-                        consider(listed);
-                    }
-                }
-            }
-            consider(plain);
-        }
     }
-    Ok(best.expect("there is always the plain model").plan)
+    best.expect("there is always the plain model").plan
 }
 
-/// The units worth listing: those that save at least twice the space their table line takes.
-fn listable(counts: &HashMap<&str, u64>, total: u64, kind: Kind) -> Vec<(String, u64)> {
-    let mut dictionary: Vec<(String, u64)> = counts
-        .iter()
-        .filter(|&(&unit, &count)| count >= 2 && worth_listing(unit, count, total, kind))
-        .map(|(&unit, &count)| (unit.to_string(), count))
-        .collect();
-    dictionary.sort_unstable();
-    dictionary
-}
-
-/// What a model would cost these cells, listing `dictionary`.
-fn evaluate(
-    cells: &[&str],
+/// A column's cells read as units once, as a model that splits them into `list`'s items (or not)
+/// reads them, for every model of them to be weighed without reading the text again: each distinct
+/// unit, with how often it comes, the number it is, and how many characters spelling it takes (an
+/// end included); and every unit in order, by its distinct unit's place, with where each cell's
+/// units begin. Weighing a model is then adding up arrays; only coding by distance needs the
+/// order, and the rest add up each distinct unit once, times how often it comes.
+struct Units<'a> {
     list: Option<char>,
-    kind: Kind,
-    dictionary: Vec<(String, u64)>,
-) -> Costed {
-    let listed: HashSet<&str> = dictionary.iter().map(|(unit, _)| unit.as_str()).collect();
-    let (mut misses, mut bits, mut classes) = (0u64, 0f64, [0u64; CLASSES]);
-    let mut above = 0u64;
-    for &cell in cells {
-        let mut own = 0u64;
-        let before = match list {
-            Some(_) => &mut own,
-            None => &mut above,
+    texts: Vec<&'a str>,
+    counts: Vec<u64>,
+    numbers: Vec<Option<u64>>,
+    spelled: Vec<u64>,
+    order: Vec<u32>,
+    cells: Vec<u32>,
+}
+
+impl<'a> Units<'a> {
+    /// The units of `cells`, read in parts one after the other, split by `list`.
+    fn of(cells: &[&[&'a str]], list: Option<char>) -> Self {
+        let mut places: HashMap<&'a str, u32> = HashMap::new();
+        let (mut texts, mut counts) = (Vec::new(), Vec::new());
+        let rows = cells.iter().map(|part| part.len()).sum::<usize>();
+        let mut order = Vec::with_capacity(rows);
+        let mut starts = Vec::with_capacity(rows + 1);
+        for &cell in cells.iter().flat_map(|part| part.iter()) {
+            starts.push(order.len() as u32);
+            for unit in units(cell, list) {
+                let place = *places.entry(unit).or_insert_with(|| {
+                    texts.push(unit);
+                    counts.push(0);
+                    texts.len() as u32 - 1
+                });
+                counts[place as usize] += 1;
+                order.push(place);
+            }
+        }
+        starts.push(order.len() as u32);
+        let numbers = texts.iter().map(|text| number(text)).collect();
+        let spelled = texts.iter().map(|text| text.chars().count() as u64 + 1).collect();
+        Self { list, texts, counts, numbers, spelled, order, cells: starts }
+    }
+
+    /// How many units the cells have.
+    fn total(&self) -> u64 {
+        self.order.len() as u64
+    }
+
+    /// How many of them are numbers.
+    fn numbers(&self) -> u64 {
+        let numbers = self.counts.iter().zip(&self.numbers).filter(|(_, number)| number.is_some());
+        numbers.map(|(&count, _)| count).sum()
+    }
+
+    /// The units worth listing for a model of `kind`: those that save at least twice the space
+    /// their table line takes, by their places, in their text's order.
+    fn listable(&self, kind: Kind) -> Vec<u32> {
+        let total = self.total();
+        let mut listable: Vec<u32> = (0..self.texts.len() as u32)
+            .filter(|&place| {
+                let (text, count) = (self.texts[place as usize], self.counts[place as usize]);
+                count >= 2 && worth_listing(text, count, total, kind)
+            })
+            .collect();
+        listable.sort_unstable_by_key(|&place| self.texts[place as usize]);
+        listable
+    }
+
+    /// What a model of `kind` would cost the cells, listing the units at the places `dictionary`
+    /// holds.
+    fn evaluate(&self, kind: Kind, dictionary: &[u32]) -> Costed {
+        let mut listed = vec![false; self.texts.len()];
+        for &place in dictionary {
+            listed[place as usize] = true;
+        }
+        // Units missed by the list, characters spelled (each unit's end counted as one), and bits
+        // of numbers past their lengths: whole numbers, added up the same in any order.
+        let (mut misses, mut spelled, mut numbered) = (0u64, 0u64, 0u64);
+        let mut classes = [0u64; CLASSES];
+        let mut add = |place: usize, number: Option<u64>, many: u64| {
+            misses += many;
+            match (kind, number) {
+                (Kind::Spell, _) => spelled += many * self.spelled[place],
+                (_, Some(number)) => {
+                    classes[bit_length(number)] += many;
+                    numbered += many * bit_length(number).saturating_sub(1) as u64;
+                }
+                (_, None) => {
+                    classes[SPELL] += many;
+                    spelled += many * self.spelled[place];
+                }
+            }
         };
-        for unit in units(cell, list) {
-            if !listed.contains(unit) {
-                misses += 1;
-                match (kind, numeric(unit, kind, *before)) {
-                    (Kind::Spell, _) => bits += spell_bits(unit),
-                    (_, Some(number)) => {
-                        classes[bit_length(number)] += 1;
-                        bits += bit_length(number).saturating_sub(1) as f64;
-                    }
-                    (_, None) => {
-                        classes[SPELL] += 1;
-                        bits += spell_bits(unit);
+        match kind {
+            // Each unit as far from the number before it: the column's cells in order.
+            Kind::Delta => {
+                let mut above = 0u64;
+                for cell in self.cells.windows(2) {
+                    let mut own = 0u64;
+                    let before = match self.list {
+                        Some(_) => &mut own,
+                        None => &mut above,
+                    };
+                    for &place in &self.order[cell[0] as usize..cell[1] as usize] {
+                        let place = place as usize;
+                        let number = self.numbers[place];
+                        if !listed[place] {
+                            add(place, number.and_then(|number| zigzag(number, *before)), 1);
+                        }
+                        if let Some(number) = number {
+                            *before = number;
+                        }
                     }
                 }
             }
-            track(unit, before);
+            // Each unit as itself, wherever it is: each distinct one once, as often as it comes.
+            _ => {
+                for place in (0..self.texts.len()).filter(|&place| !listed[place]) {
+                    add(place, self.numbers[place], self.counts[place]);
+                }
+            }
         }
+        let mut bits = (spelled * SPELL_BITS + numbered) as f64;
+        let list = self.list;
+        let ends = if list.is_some() { self.cells.len() as u64 - 1 } else { 0 };
+        if list.is_some() || !dictionary.is_empty() {
+            let mut weights = vec![misses + 1];
+            weights.extend(list.map(|_| ends.max(1)));
+            weights.extend(dictionary.iter().map(|&place| self.counts[place as usize]));
+            bits += coded_bits(&weights);
+        }
+        if kind != Kind::Spell {
+            bits += coded_bits(&classes.map(|count| count + 1));
+        }
+        let entries: f64 =
+            dictionary.iter().map(|&place| entry_bytes(self.texts[place as usize])).sum();
+        let tables = if kind == Kind::Spell { 0.0 } else { 200.0 } + 30.0;
+        let dictionary = dictionary
+            .iter()
+            .map(|&place| (self.texts[place as usize].to_string(), self.counts[place as usize]))
+            .collect();
+        let plan = Plan { list, kind, dictionary, misses, ends, classes };
+        Costed { plan, body: bits * BYTES_PER_BIT + tables, list: entries }
     }
-    let ends = if list.is_some() { cells.len() as u64 } else { 0 };
-    if list.is_some() || !dictionary.is_empty() {
-        let mut weights = vec![misses + 1];
-        weights.extend(list.map(|_| ends.max(1)));
-        weights.extend(dictionary.iter().map(|&(_, count)| count));
-        bits += coded_bits(&weights);
-    }
-    if kind != Kind::Spell {
-        bits += coded_bits(&classes.map(|count| count + 1));
-    }
-    let entries: f64 = dictionary.iter().map(|(unit, _)| entry_bytes(unit)).sum();
-    let tables = if kind == Kind::Spell { 0.0 } else { 200.0 } + 30.0;
-    let plan = Plan { list, kind, dictionary, misses, ends, classes };
-    Costed { plan, body: bits * BYTES_PER_BIT + tables, list: entries }
 }
 
 /// The bytes a value's table line takes: its code length, a tab, the value, a newline.
@@ -482,7 +622,7 @@ fn worth_listing(unit: &str, count: u64, total: u64, kind: Kind) -> bool {
 }
 
 fn spell_bits(unit: &str) -> f64 {
-    (unit.chars().count() + 1) as f64 * SPELL_BITS
+    ((unit.chars().count() + 1) as u64 * SPELL_BITS) as f64
 }
 
 /// The bits a Huffman code for these counts spends on them.
@@ -522,69 +662,140 @@ pub(crate) struct Table {
 }
 
 impl Table {
+    /// How its rows split: its separator, and the start of the lines it keeps as they are.
+    fn options(&self) -> TableOptions {
+        TableOptions { separator: self.separator, keep: self.keep.clone() }
+    }
+
     /// The cells of `line`, if it is a row.
     fn row<'a>(&self, line: &'a str) -> Option<Vec<&'a str>> {
         row(line, self.separator, self.keep.as_deref(), self.columns.len())
     }
 
+    /// The models that code `lines` in the fewest bytes, reading them with `options`, its columns
+    /// listing values where they may `index`. Given up past `deadline`.
+    ///
+    /// Each column's model is chosen from its own cells alone, so all are chosen at once; and the
+    /// lines are read a chunk at a time, each chunk on whichever thread is free.
     fn learn(
         lines: &[&str],
         options: &TableOptions,
         index: bool,
         deadline: Deadline,
     ) -> Result<Self, FoldError> {
-        let keep = options.keep.as_deref();
-        let mut widths: HashMap<usize, usize> = HashMap::new();
-        for line in lines
-            .iter()
-            .filter(|line| !line.is_empty() && !keep.is_some_and(|k| line.starts_with(k)))
-        {
-            *widths.entry(line.split(options.separator).count()).or_default() += 1;
+        let (separator, keep) = (options.separator, options.keep.as_deref());
+        let chunks = parallel::chunks(lines);
+        // A table is as wide as most of its lines, by how many cells they split into.
+        let widths = parallel::map(&chunks, |range| {
+            let mut widths: HashMap<usize, usize> = HashMap::new();
+            let lines = lines[range.clone()].iter();
+            for line in
+                lines.filter(|line| !line.is_empty() && !keep.is_some_and(|k| line.starts_with(k)))
+            {
+                *widths.entry(line.split(separator).count()).or_default() += 1;
+            }
+            widths
+        });
+        let mut all: HashMap<usize, usize> = HashMap::new();
+        for (width, rows) in widths.into_iter().flatten() {
+            *all.entry(width).or_default() += rows;
         }
-        let width = widths
+        let width = all
             .into_iter()
             .max_by_key(|&(width, rows)| (rows, width))
             .ok_or(FoldError::NotATable)?
             .0;
-        let rows: Vec<Vec<&str>> =
-            lines.iter().filter_map(|line| row(line, options.separator, keep, width)).collect();
-        let columns: Vec<Column> = (0..width)
-            .map(|at| {
-                let cells: Vec<&str> = rows.iter().map(|row| row[at]).collect();
-                plan_within(&cells, index, deadline).map(build)
-            })
-            .collect::<Result<_, _>>()?;
-        let mut spelled = Vec::new();
-        let mut above = vec![0u64; width];
-        for row in &rows {
-            for (at, cell) in row.iter().enumerate() {
-                columns[at].spelled(cell, &mut above[at], &mut spelled);
+        // The rows' cells, a chunk of lines at a time, and each chunk's a column at a time: the
+        // cells a column's model is chosen from lie side by side, read where they are.
+        let read = parallel::map(&chunks, |range| {
+            let mut cells: Vec<Vec<&str>> = vec![Vec::new(); width];
+            let lines = lines[range.clone()].iter();
+            for row in lines.filter_map(|line| row(line, separator, keep, width)) {
+                for (column, cell) in cells.iter_mut().zip(row) {
+                    column.push(cell);
+                }
             }
+            cells
+        });
+        // Columns are weighed each on its own thread, where the table is large enough to be read
+        // in more than one chunk.
+        let places: Vec<usize> = (0..width).collect();
+        let columns = parallel::map_if(chunks.len() > 1, &places, |&at| {
+            let cells: Vec<&[&str]> = read.iter().map(|chunk| &chunk[at][..]).collect();
+            plan_within(&cells, index, deadline).map(build)
+        });
+        let columns: Vec<Column> = columns.into_iter().collect::<Result<_, _>>()?;
+        // What the columns spell out, in the rows' order, each chunk from the numbers above it.
+        let lasts = parallel::map(&read, |cells| {
+            columns.iter().zip(cells).map(|(column, cells)| last(column, cells.iter())).collect()
+        });
+        let chunks: Vec<(&Vec<Vec<&str>>, Vec<u64>)> =
+            read.iter().zip(starts(lasts, width)).collect();
+        let spelled = parallel::map(&chunks, |(cells, start)| {
+            let (mut above, mut spelled) = (start.clone(), Vec::new());
+            for row in 0..cells[0].len() {
+                for (at, column) in cells.iter().enumerate() {
+                    columns[at].spelled(column[row], &mut above[at], &mut spelled);
+                }
+            }
+            spelled
+        });
+        // The chunks' units joined, each chunk freed as it is added, for the spelling to be
+        // learnt from them where they lie.
+        let mut units = Vec::with_capacity(spelled.iter().map(Vec::len).sum());
+        for chunk in spelled {
+            units.extend(chunk);
         }
-        let spell = TextCode::learn_within(spelled.iter().copied(), index, deadline)?;
-        Ok(Self { separator: options.separator, keep: options.keep.clone(), columns, spell })
+        let spell = TextCode::learn_within(units, index, deadline)?;
+        Ok(Self { separator, keep: options.keep.clone(), columns, spell })
     }
 
-    fn encode(&self, lines: &[&str], deadline: Deadline) -> Result<Vec<Line>, FoldError> {
-        let mut above = vec![0u64; self.columns.len()];
+    /// Each of `lines` coded, a row as its bits, and made into what `out` makes of it: a chunk of
+    /// lines at a time, each from the numbers the rows above it leave. Given up past `deadline`.
+    fn encode<R: Send>(
+        &self,
+        lines: &[&str],
+        deadline: Deadline,
+        out: impl Fn(Line) -> R + Sync,
+    ) -> Result<Vec<R>, FoldError> {
+        let chunks = parallel::chunks(lines);
+        let lasts = parallel::map(&chunks, |range| {
+            let rows: Vec<Vec<&str>> =
+                lines[range.clone()].iter().filter_map(|line| self.row(line)).collect();
+            let columns = self.columns.iter().enumerate();
+            columns.map(|(at, column)| last(column, rows.iter().map(|row| &row[at]))).collect()
+        });
+        let chunks: Vec<(Range<usize>, Vec<u64>)> =
+            chunks.into_iter().zip(starts(lasts, self.columns.len())).collect();
+        let coded = parallel::map(&chunks, |(range, start)| {
+            let mut above = start.clone();
+            let mut coded = Vec::with_capacity(range.len());
+            for (at, line) in lines[range.clone()].iter().enumerate() {
+                deadline.check_at(at)?;
+                coded.push(out(self.encode_line(line, &mut above)));
+            }
+            Ok(coded)
+        });
         let mut body = Vec::with_capacity(lines.len());
-        for (at, line) in lines.iter().enumerate() {
-            deadline.check_at(at)?;
-            if line.is_empty() {
-                body.push(Line::Empty);
-                continue;
-            }
-            let Some(cells) = self.row(line) else {
-                body.push(Line::Kept(escape(line)));
-                continue;
-            };
-            let mut writer = BitWriter::new();
-            for (column, cell) in cells.iter().enumerate() {
-                self.columns[column].write_cell(&mut writer, cell, &mut above[column], &self.spell);
-            }
-            body.push(Line::Bits(writer.finish()));
+        for chunk in coded {
+            body.extend(chunk?);
         }
         Ok(body)
+    }
+
+    /// `line` coded, a row as its bits from the numbers `above` it, which it leaves for the next.
+    fn encode_line(&self, line: &str, above: &mut [u64]) -> Line {
+        if line.is_empty() {
+            return Line::Empty;
+        }
+        let Some(cells) = self.row(line) else {
+            return Line::Kept(escape(line));
+        };
+        let mut writer = BitWriter::new();
+        for (column, cell) in cells.iter().enumerate() {
+            self.columns[column].write_cell(&mut writer, cell, &mut above[column], &self.spell);
+        }
+        Line::Bits(writer.finish())
     }
 
     /// The values its lists and spelling put in an index.
@@ -640,11 +851,40 @@ impl Table {
         out
     }
 
+    /// The row a body line's bits spell, its cells joined by the separator: refused, with the
+    /// column that doesn't read, where the bits spell no row, or where the row would come to more
+    /// than `room` bytes, before those bytes are made.
+    fn read_row(
+        &self,
+        reader: &mut BitReader<'_>,
+        above: &mut [u64],
+        room: usize,
+    ) -> Result<String, (usize, Misread)> {
+        let mut row = String::new();
+        for (at, column) in self.columns.iter().enumerate() {
+            if at > 0 {
+                if row.len() + self.separator.len_utf8() > room {
+                    return Err((at, Misread::TooLarge));
+                }
+                row.push(self.separator);
+            }
+            let room = room - row.len();
+            let cell = column.read_cell(reader, &mut above[at], &self.spell, room);
+            row.push_str(&cell.map_err(|misread| (at, misread))?);
+        }
+        Ok(row)
+    }
+
     fn read(folded: &Folded<'_>, index: Option<&Index>) -> Result<Self, UnfoldError> {
-        let sections = container::sections(&folded.tables);
+        Self::from_lines(&folded.tables, index)
+    }
+
+    /// The table its table lines describe, as [`Table::header`] wrote them.
+    fn from_lines(tables: &[TableLine], index: Option<&Index>) -> Result<Self, UnfoldError> {
+        let sections = container::sections(tables);
         let section =
             |name: &str| sections.iter().find(|(found, _)| *found == name).map(|(_, lines)| lines);
-        let first = folded.tables.first().map_or(1, |line| line.number);
+        let first = tables.first().map_or(1, |line| line.number);
         let missing = |what: &str| UnfoldError::Table {
             line: first,
             problem: format!("no `{what}` section"),
@@ -716,6 +956,32 @@ impl Table {
         let spell = TextCode::from_table(section("spell").ok_or_else(|| missing("spell"))?, index)?;
         Ok(Self { separator, keep, columns, spell })
     }
+}
+
+/// The number `column` has last among `cells`, its cells in some rows, where it carries one down
+/// to the row below (a list's items are each coded from the item before instead), or `None` where
+/// it has none.
+fn last<S: AsRef<str>>(column: &Column, cells: impl DoubleEndedIterator<Item = S>) -> Option<u64> {
+    match column.list {
+        Some(_) => None,
+        None => cells.rev().find_map(|cell| number(cell.as_ref())),
+    }
+}
+
+/// The numbers above each chunk of rows, in each column, as the chunks before it leave them, from
+/// the number each chunk has last in each column (see [`last`]); 0, above the first row.
+fn starts(lasts: Vec<Vec<Option<u64>>>, width: usize) -> Vec<Vec<u64>> {
+    let mut above = vec![0u64; width];
+    let mut starts = Vec::with_capacity(lasts.len());
+    for chunk in lasts {
+        starts.push(above.clone());
+        for (above, last) in above.iter_mut().zip(chunk) {
+            if let Some(last) = last {
+                *above = last;
+            }
+        }
+    }
+    starts
 }
 
 /// The cells of `line`, if it is a row of a table `width` wide.
@@ -798,7 +1064,7 @@ pub(crate) fn squeeze(
         }
         None => Table::learn(&lines, options, index, deadline)?,
     };
-    let body = Body::Lines(table.encode(&lines, deadline)?);
+    let body = Body::Lines(table.encode(&lines, deadline, |line| line)?);
     Ok(Squeezed { options: Vec::new(), tables: Tables::Table(table), body })
 }
 
@@ -807,7 +1073,6 @@ pub(crate) fn unsqueeze(
     index: Option<&Index>,
 ) -> Result<Vec<u8>, UnfoldError> {
     let table = Table::read(folded, index)?;
-    let separator = table.separator.to_string();
     let mut above = vec![0u64; table.columns.len()];
     let mut out = String::new();
     for (at, line) in folded.body.iter().enumerate() {
@@ -823,20 +1088,266 @@ pub(crate) fn unsqueeze(
         }
         let bits = super::bits_of(folded, line)?;
         let mut reader = bits.reader();
-        for (column_at, column) in table.columns.iter().enumerate() {
-            if column_at > 0 {
-                out.push_str(&separator);
-            }
-            let cell = column.read_cell(&mut reader, &mut above[column_at], &table.spell);
-            out.push_str(&cell.ok_or_else(|| {
-                super::corrupt(line, &format!("column {} doesn't decode", column_at + 1))
-            })?);
-        }
+        let row = table.read_row(&mut reader, &mut above, usize::MAX).map_err(|(column, _)| {
+            super::corrupt(line, &format!("column {} doesn't decode", column + 1))
+        })?;
+        out.push_str(&row);
         if !reader.rest_is_zero() {
             return Err(super::corrupt(line, "bits are left over after the row"));
         }
     }
     Ok(out.into_bytes())
+}
+
+/// The table unit's format, the first thing its choices say: an orimoji reads its own and every
+/// earlier one, and refuses a newer one by its number.
+const UNIT_FORMAT: u64 = 1;
+
+/// How many bits a table unit's choices give their format.
+const UNIT_FORMAT_BITS: u32 = 4;
+
+/// What a table unit's choices say: their format, whether its tables are deflated (or kept as the
+/// bytes of their text, where deflating would make them larger), and the fingerprint of it all
+/// and of the table line as written.
+#[derive(Clone, Copy, Debug)]
+struct UnitChoices {
+    format: u64,
+    deflated: bool,
+    fingerprint: u32,
+}
+
+impl UnitChoices {
+    /// The bits: the format in four, whether the tables are deflated in one, and the fingerprint
+    /// in 32.
+    fn write(&self, alphabet: Alphabet) -> String {
+        let mut writer = BitWriter::new();
+        writer.write(self.format, UNIT_FORMAT_BITS);
+        writer.bit(self.deflated);
+        writer.write(self.fingerprint as u64, 32);
+        alphabet.fold_bits(&writer.finish())
+    }
+
+    fn read(text: &str, alphabet: Alphabet) -> Result<Self, UnfoldError> {
+        let bad = |why: &str| UnfoldError::Choices(why.to_string());
+        let bits = alphabet.unfold_bits(text).map_err(|error| bad(&error.to_string()))?;
+        let mut reader = bits.reader();
+        let short = || bad("they are cut short");
+        let format = match reader.read(UNIT_FORMAT_BITS).ok_or_else(short)? {
+            0 => return Err(bad("no format is numbered 0")),
+            format if format <= UNIT_FORMAT => format,
+            newer => {
+                let why = format!(
+                    "table unit format {newer}, newer than this orimoji reads ({UNIT_FORMAT})"
+                );
+                return Err(bad(&why));
+            }
+        };
+        let deflated = reader.bit().ok_or_else(short)?;
+        let fingerprint = reader.read(32).ok_or_else(short)? as u32;
+        match alphabet.fold_bits(&bits.prefix(reader.position())) == text {
+            true => Ok(Self { format, deflated, fingerprint }),
+            false => Err(bad("more after them than the zeros that fill them out")),
+        }
+    }
+
+    /// FNV-1a over what the choices say, as a table unit's, and the table line as written.
+    fn fingerprint_of(&self, table: &str) -> u32 {
+        let said = format!("table {} {}\n", self.format, self.deflated as u8);
+        said.bytes()
+            .chain(table.bytes())
+            .fold(0x811c_9dc5u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(0x0100_0193))
+    }
+}
+
+/// The unit of `table`: its choices, and its tables as one line of `alphabet`, deflated where that
+/// is smaller, each value its columns or its spelling list written where it is listed.
+fn unit_of(table: &Table, alphabet: Alphabet) -> Unit {
+    let text = table.header(None).join("\n");
+    let packed = super::deflate::deflate(text.as_bytes(), &[]).expect("deflate takes any bytes");
+    let deflated = packed.len() < text.len();
+    let bytes = if deflated { packed } else { text.into_bytes() };
+    let line = alphabet.fold_bytes(&bytes);
+    let choices = UnitChoices { format: UNIT_FORMAT, deflated, fingerprint: 0 };
+    let fingerprint = choices.fingerprint_of(&line);
+    Unit {
+        choices: UnitChoices { fingerprint, ..choices }.write(alphabet),
+        table: line,
+        index: None,
+    }
+}
+
+/// The table `unit` holds, once its choices say its table line is the one they were made with.
+fn table_of(unit: &Unit, alphabet: Alphabet) -> Result<Table, UnfoldError> {
+    let choices = UnitChoices::read(&unit.choices, alphabet)?;
+    if unit.index.is_some() {
+        return Err(UnfoldError::Unit(
+            "an index, where a table's unit lists its values in its table".to_string(),
+        ));
+    }
+    if choices.fingerprint_of(&unit.table) != choices.fingerprint {
+        return Err(UnfoldError::PartsDontFit);
+    }
+    let bad = UnfoldError::CodeTable;
+    let bytes = alphabet.unfold_bytes(&unit.table).map_err(|error| bad(error.to_string()))?;
+    if alphabet.fold_bytes(&bytes) != unit.table {
+        return Err(bad("more in the table's line than its bytes".to_string()));
+    }
+    let text = match choices.deflated {
+        // Tables are never more than a few times what they deflate to.
+        true => {
+            super::deflate::inflate(&bytes, &[], Some(64 * bytes.len() + (1 << 20))).map_err(bad)?
+        }
+        false => bytes,
+    };
+    let text = String::from_utf8(text).map_err(|_| bad("its tables aren't UTF-8".to_string()))?;
+    let lines: Vec<TableLine> =
+        text.split('\n').map(|text| TableLine { number: 1, text: text.to_string() }).collect();
+    Table::from_lines(&lines, None).map_err(|error| match error {
+        UnfoldError::Table { problem, .. } => bad(problem),
+        error => error,
+    })
+}
+
+/// Each line of `text` folded with `table` into `alphabet`: a row as its bits, any other line kept
+/// behind a space, and an empty line empty.
+fn folded_lines(
+    table: &Table,
+    text: &str,
+    alphabet: Alphabet,
+    deadline: Deadline,
+) -> Result<Vec<String>, FoldError> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    table.encode(&lines, deadline, |line| match line {
+        Line::Empty => String::new(),
+        Line::Bits(bits) => alphabet.fold_bits(&bits),
+        Line::Kept(kept) => format!(" {kept}"),
+        Line::Bytes(_) => unreachable!("a table writes rows as bits"),
+    })
+}
+
+/// `texts` folded together by the table squeeze, reading them with `options`: one set of column
+/// models, learnt over all their rows and kept once, in the unit they share, and each text's
+/// lines, a line for each of its lines; with the values the models list, where they may `index`.
+/// Given up past `deadline`.
+pub(crate) fn fold_together(
+    texts: &[&str],
+    options: &TableOptions,
+    alphabet: Alphabet,
+    index: bool,
+    deadline: Deadline,
+) -> Result<(Together, Vec<String>), FoldError> {
+    let all: Vec<&str> = texts.iter().flat_map(|text| text.split('\n')).collect();
+    let table = Table::learn(&all, options, index, deadline)?;
+    let lines = texts
+        .iter()
+        .map(|text| folded_lines(&table, text, alphabet, deadline))
+        .collect::<Result<_, _>>()?;
+    let unit = unit_of(&table, alphabet);
+    Ok((Together { lines, unit }, table.index_values()))
+}
+
+/// `text` folded alone by the table squeeze, reading it with `options`, into each of `alphabets`,
+/// its models learnt once: its unit and its lines in each.
+pub(crate) fn fold_alone_in_each(
+    text: &str,
+    options: &TableOptions,
+    index: bool,
+    alphabets: &[Alphabet],
+) -> Result<Vec<(Unit, Vec<String>)>, FoldError> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let table = Table::learn(&lines, options, index, Deadline::NONE)?;
+    alphabets
+        .iter()
+        .map(|&alphabet| {
+            let lines = folded_lines(&table, text, alphabet, Deadline::NONE)?;
+            Ok((unit_of(&table, alphabet), lines))
+        })
+        .collect()
+}
+
+/// `text` folded with the table `unit` holds, made before: every row it shares with what that
+/// unit was made for folds to the same line, and the unit stays as it was.
+pub(crate) fn fold_using_data_of(
+    text: &str,
+    unit: &Unit,
+    alphabet: Alphabet,
+) -> Result<Vec<String>, FoldError> {
+    let table = table_of(unit, alphabet).map_err(FoldError::Previous)?;
+    folded_lines(&table, text, alphabet, Deadline::NONE)
+}
+
+/// How the rows of the table `unit` holds split, as a fold with it splits them.
+pub(crate) fn options_of(unit: &Unit, alphabet: Alphabet) -> Result<TableOptions, UnfoldError> {
+    Ok(table_of(unit, alphabet)?.options())
+}
+
+/// How the rows of the table in the folded file `folded` split, as a fold with its tables splits
+/// them; `index` is the index it was folded with, if it needs one.
+pub(crate) fn options_in(
+    folded: &Folded<'_>,
+    index: Option<&Index>,
+) -> Result<TableOptions, UnfoldError> {
+    Ok(Table::read(folded, index)?.options())
+}
+
+/// The values the table `unit` holds lists, in its columns and its spelling: what a fold of the
+/// first two formats wrote as its index.
+pub(crate) fn listed(unit: &Unit, alphabet: Alphabet) -> Result<Vec<String>, UnfoldError> {
+    Ok(table_of(unit, alphabet)?.index_values())
+}
+
+/// What `lines` folded with the table `unit` holds are, back in their text, joined by newlines.
+/// Refused if the unit's choices and table don't belong together, if a line is damaged (by its
+/// number, counting from 1), or if the text would come to more than `limit` bytes, before those
+/// bytes are made.
+pub(crate) fn unfold<S: AsRef<str>>(
+    lines: &[S],
+    unit: &Unit,
+    alphabet: Alphabet,
+    limit: usize,
+) -> Result<String, UnfoldError> {
+    let table = table_of(unit, alphabet)?;
+    let mut above = vec![0u64; table.columns.len()];
+    let mut out = String::new();
+    for (at, line) in lines.iter().enumerate() {
+        let number = at + 1;
+        let too_large = UnfoldError::TooLarge { line: number, limit };
+        if at > 0 {
+            if out.len() >= limit {
+                return Err(too_large);
+            }
+            out.push('\n');
+        }
+        let corrupt =
+            |problem: &str| UnfoldError::Corrupt { line: number, problem: problem.to_string() };
+        let line = line.as_ref();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(kept) = line.strip_prefix(' ') {
+            let kept = unescape(kept).map_err(|problem| corrupt(&problem))?;
+            if out.len() + kept.len() > limit {
+                return Err(too_large);
+            }
+            out.push_str(&kept);
+            continue;
+        }
+        let bits = alphabet
+            .unfold_bits(line)
+            .map_err(|error| UnfoldError::Alphabet { line: number, error })?;
+        let mut reader = bits.reader();
+        match table.read_row(&mut reader, &mut above, limit - out.len()) {
+            Err((_, Misread::TooLarge)) => return Err(too_large),
+            Err((column, Misread::Corrupt)) => {
+                return Err(corrupt(&format!("column {} doesn't decode", column + 1)));
+            }
+            Ok(_) if alphabet.fold_bits(&bits.prefix(reader.position())) != line => {
+                return Err(corrupt("more after the row's end than the zeros that fill it out"));
+            }
+            Ok(row) => out.push_str(&row),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -915,5 +1426,153 @@ mod tests {
         let plan = plan(&cells, true);
         assert_eq!(plan.list, Some(','));
         assert!(plan.dictionary.len() >= 15);
+    }
+
+    /// What a model would cost, weighed over the cells' text, unit by unit, as a column was
+    /// weighed before its units were read into arrays: kept to hold [`Units::evaluate`] to it.
+    fn first_evaluate(
+        cells: &[&str],
+        list: Option<char>,
+        kind: Kind,
+        dictionary: Vec<(String, u64)>,
+    ) -> Costed {
+        let listed: std::collections::HashSet<&str> =
+            dictionary.iter().map(|(unit, _)| unit.as_str()).collect();
+        let (mut misses, mut bits, mut classes) = (0u64, 0f64, [0u64; CLASSES]);
+        let mut above = 0u64;
+        for &cell in cells {
+            let mut own = 0u64;
+            let before = match list {
+                Some(_) => &mut own,
+                None => &mut above,
+            };
+            for unit in units(cell, list) {
+                if !listed.contains(unit) {
+                    misses += 1;
+                    match (kind, numeric(unit, kind, *before)) {
+                        (Kind::Spell, _) => bits += spell_bits(unit),
+                        (_, Some(number)) => {
+                            classes[bit_length(number)] += 1;
+                            bits += bit_length(number).saturating_sub(1) as f64;
+                        }
+                        (_, None) => {
+                            classes[SPELL] += 1;
+                            bits += spell_bits(unit);
+                        }
+                    }
+                }
+                track(unit, before);
+            }
+        }
+        let ends = if list.is_some() { cells.len() as u64 } else { 0 };
+        if list.is_some() || !dictionary.is_empty() {
+            let mut weights = vec![misses + 1];
+            weights.extend(list.map(|_| ends.max(1)));
+            weights.extend(dictionary.iter().map(|&(_, count)| count));
+            bits += coded_bits(&weights);
+        }
+        if kind != Kind::Spell {
+            bits += coded_bits(&classes.map(|count| count + 1));
+        }
+        let entries: f64 = dictionary.iter().map(|(unit, _)| entry_bytes(unit)).sum();
+        let tables = if kind == Kind::Spell { 0.0 } else { 200.0 } + 30.0;
+        let plan = Plan { list, kind, dictionary, misses, ends, classes };
+        Costed { plan, body: bits * BYTES_PER_BIT + tables, list: entries }
+    }
+
+    /// The units worth listing, counted over the cells' text: kept to hold [`Units::listable`] to.
+    fn first_listable(cells: &[&str], list: Option<char>, kind: Kind) -> Vec<(String, u64)> {
+        let (mut counts, mut total) = (HashMap::<&str, u64>::new(), 0u64);
+        for &cell in cells {
+            for unit in units(cell, list) {
+                *counts.entry(unit).or_default() += 1;
+                total += 1;
+            }
+        }
+        let mut dictionary: Vec<(String, u64)> = counts
+            .iter()
+            .filter(|&(&unit, &count)| count >= 2 && worth_listing(unit, count, total, kind))
+            .map(|(&unit, &count)| (unit.to_string(), count))
+            .collect();
+        dictionary.sort_unstable();
+        dictionary
+    }
+
+    /// Every way of coding a column costs, weighed over arrays of its units, to the bit what it
+    /// cost weighed over its text: so the same model wins, and a fold is the same file.
+    #[test]
+    fn weighing_over_arrays_costs_what_weighing_the_text_did() {
+        let mut columns: Vec<Vec<String>> = vec![
+            (0..300u64).map(|i| (10 + i * 10 + i % 7).to_string()).collect(),
+            (0..300u64).map(|i| ((i * 7919) % 1000).to_string()).collect(),
+            // Distances too far to fold, numbers too long to be one, and numbers spelled two ways.
+            [
+                "18446744073709551615",
+                "0",
+                "18446744073709551615",
+                "1",
+                "007",
+                "99999999999999999999",
+            ]
+            .repeat(20)
+            .iter()
+            .map(|cell| cell.to_string())
+            .collect(),
+            ["a,b", "", "a,,b", ",", "b,c,a", "12,13,15", "7;8", "a;b,c", "café,naïve", "a,b"]
+                .repeat(30)
+                .iter()
+                .map(|cell| cell.to_string())
+                .collect(),
+            (0..300).map(|i| ["x", "", "yy", "12", "zz zz"][i % 5].to_string()).collect(),
+        ];
+        let path = format!("{}/examples/data/steam-games-excerpt.tsv", env!("CARGO_MANIFEST_DIR"));
+        let listing = std::fs::read_to_string(path).expect("the excerpt is there");
+        let rows: Vec<Vec<&str>> = listing
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split('\t').collect())
+            .collect();
+        let width = rows[0].len();
+        for at in 0..width {
+            let cells = rows.iter().filter(|row| row.len() == width).map(|row| row[at].to_string());
+            columns.push(cells.collect());
+        }
+        let same = |a: &Costed, b: &Costed| {
+            a.body.to_bits() == b.body.to_bits()
+                && a.list.to_bits() == b.list.to_bits()
+                && (a.plan.list, a.plan.kind, a.plan.misses, a.plan.ends)
+                    == (b.plan.list, b.plan.kind, b.plan.misses, b.plan.ends)
+                && a.plan.classes == b.plan.classes
+                && a.plan.dictionary == b.plan.dictionary
+        };
+        let mut weighed = 0;
+        for column in &columns {
+            let cells: Vec<&str> = column.iter().map(String::as_str).collect();
+            for list in [None, Some(','), Some(';')] {
+                // Read in parts, as a large table's column is.
+                let parts: Vec<&[&str]> = cells.chunks(37).collect();
+                let units = Units::of(&parts, list);
+                for kind in [Kind::Spell, Kind::Number, Kind::Delta] {
+                    let first = first_listable(&cells, list, kind);
+                    let listable = units.listable(kind);
+                    let named: Vec<(String, u64)> = listable
+                        .iter()
+                        .map(|&place| {
+                            (units.texts[place as usize].to_string(), units.counts[place as usize])
+                        })
+                        .collect();
+                    assert_eq!(named, first, "{list:?} {kind:?}");
+                    for (dictionary, first_dictionary) in
+                        [(&[][..], Vec::new()), (&listable[..], first)]
+                    {
+                        let costed = units.evaluate(kind, dictionary);
+                        let first = first_evaluate(&cells, list, kind, first_dictionary);
+                        assert!(same(&costed, &first), "{list:?} {kind:?} {cells:?}");
+                        weighed += 1;
+                    }
+                }
+            }
+        }
+        assert!(weighed >= 100);
     }
 }

@@ -9,8 +9,8 @@
 //!   base94, braille, two-byte letters, one-cell symbols or CJK.
 //!
 //! The folded text names both in its first line and holds whatever else it needs, so [`unfold`]
-//! needs nothing else. The text squeeze folds into an `.ori` ([`ori`]), any other into a folded
-//! file:
+//! needs nothing else. The text and table squeezes fold into an `.ori` ([`ori`]), any other, or
+//! theirs kept [readable](Fold::readable), into a folded file:
 //!
 //! ```
 //! use orimoji::{Alphabet, Fold, Indexing, Squeeze};
@@ -65,8 +65,8 @@
 //!
 //! The line squeezes ([`Squeeze::by_line`]) fold every line into a line of its own, so a folded
 //! text kept in git diffs like the original. Their tables come from the whole text, though, and a
-//! rebuilt table can change every line. [`fold_keeping`] folds a new version with an older fold's
-//! tables (and index) instead, so only the lines that changed change:
+//! rebuilt table can change every line. [`fold_using_data_of`] folds a new version with the data of
+//! an earlier fold, its tables (and index), instead, so only the lines that changed change:
 //!
 //! ```
 //! use orimoji::{Alphabet, Fold, Squeeze, TableOptions};
@@ -74,7 +74,7 @@
 //! let how = Fold::new(Squeeze::Table(TableOptions::default()), Alphabet::Base64Url);
 //! let before = orimoji::fold(b"10\tValve\n20\tValve\n30\tGearbox", &how)?.text;
 //! let newer = b"10\tValve\n20\tValve\n30\tGearbox\n40\tNew Studio";
-//! let after = orimoji::fold_keeping(newer, &before, None, &how)?;
+//! let after = orimoji::fold_using_data_of(newer, &before, None, &how)?;
 //! let (old, new): (Vec<_>, Vec<_>) = (before.lines().collect(), after.lines().collect());
 //! assert_eq!(old[old.len() - 3..], new[new.len() - 4..new.len() - 1], "the old rows fold the same");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -83,16 +83,19 @@
 //! # Files
 //!
 //! [`files::fold_files`] and [`files::unfold_files`] do the same to files, exactly as the command
-//! line does: in place, or beside them with a suffix, as the caller's [`Output`] says. Text files
-//! folded together share one unit, in an `.orinv` beside them ([`ori`]); files of any other
-//! squeeze fold each on its own.
+//! line does: in place, or beside them with a suffix, as the caller's [`Output`] says. Files the
+//! text or the table squeeze folds together share one unit, in an `.orinv` beside them ([`ori`]);
+//! files of any other squeeze fold each on its own.
 //!
 //! # Parts
 //!
 //! A program with a file format of its own folds into [`parts`] instead: the lines, and their
 //! [`parts::Unit`] (the choices the fold made, the code table the lines are spelled in, and the
 //! index), as values for it to keep where it suits, smaller than a folded file and with no header
-//! of their own. The unit's three always go together.
+//! of their own. The unit's three always go together. (The text squeeze's parts: the table
+//! squeeze's units are an `.ori`'s only.)
+
+#![forbid(unsafe_code)]
 
 pub mod alphabet;
 pub mod bits;
@@ -112,6 +115,7 @@ mod deadline;
 mod error;
 mod escape;
 mod graph;
+mod parallel;
 mod sharing;
 
 pub use alphabet::Alphabet;
@@ -122,6 +126,7 @@ pub use squeeze::{Squeeze, TableOptions};
 
 use buffer::Buffered;
 use deadline::Deadline;
+use parts::Together;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -135,7 +140,9 @@ pub struct Fold {
     /// is. 100 by default.
     pub wrap: usize,
     /// Whether the squeeze's tables stay readable text. By default they are deflated and folded
-    /// like the body wherever that makes them smaller, which is nearly always.
+    /// like the body wherever that makes them smaller, which is nearly always. Readable, the text
+    /// and table squeezes fold into a folded file, its index inside it, and not an `.ori`, whose
+    /// unit is folded whole.
     pub readable: bool,
     /// Whether the table and text squeezes may index: write a column's common values, and common
     /// words and terminal escapes, as their places in a list. A value is listed only if it saves
@@ -163,12 +170,18 @@ pub struct Fold {
     /// Whether a folded text that needs an index keeps it inside, in format 2, so that it unfolds
     /// alone and the two are never parted: on, the default, and always so for files orimoji
     /// writes. Off, the index comes back beside the text, to be kept and given back, as orimoji's
-    /// format 1 did. (The text squeeze's parts keep theirs in their unit, see [`parts`].)
+    /// format 1 did. (On, the text and table squeezes fold a text alone into an `.ori`, whose unit
+    /// holds what its index would, see [`ori`].)
     pub index_inside: bool,
     /// Where files folded together keep the `.orinv` they share, when [`files`] writes them (the
-    /// text squeeze's, see [`ori`]): `None`, the default, is beside the first of them, named after
-    /// its folder.
+    /// text and table squeezes', see [`ori`]): `None`, the default, is beside the first of them,
+    /// named after its folder.
     pub orinv_dir: Option<PathBuf>,
+    /// Whether [`files`] folds every file alone, its unit inside its own `.ori`, so that as many
+    /// files come out as go in and no `.orinv` is written: off by default, when files that take
+    /// less sharing a unit share one. Folded with an earlier fold's data, each file gets a copy of
+    /// its unit.
+    pub no_orinv: bool,
 }
 
 /// [`Fold::buffer_past`] unless set otherwise: 8 MiB.
@@ -187,6 +200,7 @@ impl Fold {
             buffer_folder: None,
             index_inside: true,
             orinv_dir: None,
+            no_orinv: false,
         }
     }
 
@@ -240,9 +254,9 @@ pub struct FoldedAll {
     pub squeeze: Squeeze,
 }
 
-/// `input`, folded. The text squeeze folds into an `.ori` (see [`ori`]), its unit inside it, as
-/// [`Squeeze::Auto`] does when it chooses the text squeeze; with [`Fold::index_inside`] off, into
-/// the first format, as every squeeze does.
+/// `input`, folded. The text and table squeezes fold into an `.ori` (see [`ori`]), its unit inside
+/// it, as [`Squeeze::Auto`] does when it chooses one of them; with [`Fold::index_inside`] off, into
+/// the first format, as every squeeze does, and with [`Fold::readable`] on, into a folded file.
 pub fn fold(input: &[u8], how: &Fold) -> Result<Folded, FoldError> {
     let FoldedAll { mut texts, indexing, judged, squeeze } = fold_all(&[input], how)?;
     Ok(Folded { text: texts.remove(0), indexing, judged, squeeze })
@@ -254,9 +268,9 @@ pub fn fold(input: &[u8], how: &Fold) -> Result<Folded, FoldError> {
 /// [`Fold::index_inside`] off, it is kept once for them all, beside them, as the first format kept
 /// it. [`Squeeze::Auto`] chooses one squeeze for them all, the one that folds them smallest
 /// together. One input folds as [`fold`] folds it; several share an index only as folded files
-/// of the first two formats can, the text squeeze's too. Texts that share their code as well,
-/// kept once, are [`parts::fold_together`]'s and [`parts::fold_grouped`]'s, and [`files`] writes
-/// them as the command line does.
+/// of the first two formats can, the text and table squeezes' too. Texts that share their code or
+/// their models as well, kept once, are [`parts::fold_together`]'s and [`parts::fold_grouped`]'s,
+/// and [`files`] writes them as the command line does, tables too.
 pub fn fold_all(inputs: &[&[u8]], how: &Fold) -> Result<FoldedAll, FoldError> {
     let folder = how.buffer_folder.clone().unwrap_or_else(std::env::temp_dir);
     fold_each(inputs, how, &folder).map_err(|(_, error)| error)
@@ -272,20 +286,51 @@ struct Made {
     weighed: bool,
 }
 
-/// `input` folded alone into an `.ori` by the text squeeze, its unit inside it.
-fn fold_ori(input: &[u8], how: &Fold) -> Result<Made, FoldError> {
+/// `input` folded alone into an `.ori` by `squeeze`, the text or the table squeeze, its unit inside
+/// it, indexing or not as `index` says. The text squeeze weighs its index itself; the table
+/// squeeze's estimates decide it, and it gives up past `deadline`.
+fn fold_ori(
+    input: &[u8],
+    squeeze: &Squeeze,
+    how: &Fold,
+    index: bool,
+    deadline: Deadline,
+) -> Result<Made, FoldError> {
     let text = std::str::from_utf8(input)
         .map_err(|error| FoldError::NotText { at: error.valid_up_to() })?;
-    let folded = parts::fold(text, how.alphabet, how.index);
-    let whole = ori::whole(&folded.lines, &folded.unit, how.alphabet);
-    let indexing = match (how.index, folded.unit.index) {
-        (_, Some(index)) => Indexing::Index(index),
-        (true, None) => Indexing::Unneeded,
-        (false, None) => Indexing::Off,
+    let alphabet = how.alphabet;
+    let (whole, indexing, weighed) = match squeeze {
+        Squeeze::Table(options) => {
+            let (together, listed) =
+                squeeze::table::fold_together(&[text], options, alphabet, index, deadline)?;
+            let Together { mut lines, unit } = together;
+            let whole = ori::whole(ori::Kind::Table, &lines.remove(0), &unit, alphabet);
+            (whole, indexing_of(index, listed), false)
+        }
+        _ => {
+            let folded = parts::fold(text, alphabet, index);
+            let whole = ori::whole(ori::Kind::Text, &folded.lines, &folded.unit, alphabet);
+            let indexing = match folded.unit.index {
+                Some(index) => Indexing::Index(index),
+                None => indexing_of(index, []),
+            };
+            (whole, indexing, index)
+        }
     };
     let size = whole.len();
     let texts = Buffered::new(vec![whole]);
-    Ok(Made { squeeze: Squeeze::Text, texts, indexing, size, weighed: how.index })
+    Ok(Made { squeeze: squeeze.clone(), texts, indexing, size, weighed })
+}
+
+/// What became of an index, asked for or not as `index` says, given the values a fold lists: not
+/// asked for, none worth keeping, or those values, sorted.
+pub(crate) fn indexing_of(index: bool, values: impl IntoIterator<Item = String>) -> Indexing {
+    let values: BTreeSet<String> = values.into_iter().collect();
+    match (index, values.is_empty()) {
+        (false, _) => Indexing::Off,
+        (true, true) => Indexing::Unneeded,
+        (true, false) => Indexing::Index(Index::new(values).expect("a set holds no value twice")),
+    }
 }
 
 /// [`fold_all`], buffering in `folder`, and saying which input a fold failed on, if it failed on
@@ -299,17 +344,21 @@ pub(crate) fn fold_each(
     // The estimates' fold: with the squeeze asked for, or the smallest of auto's. Each fold is
     // weighed as it is made, and only the smallest so far is kept, buffered while the next is made.
     let (mut smallest, mut failed): (Option<Made>, _) = (None, None);
-    // One input folds by the text squeeze into an `.ori`, whose unit goes with its lines; several
-    // share an index, as only the first two formats can.
-    let ori = inputs.len() == 1 && how.index_inside;
+    // One input folds by the text or the table squeeze into an `.ori`, whose unit goes with its
+    // lines; several share an index, as only the first two formats can, and tables kept readable
+    // need a folded file, whose tables are text.
+    let ori = inputs.len() == 1 && how.index_inside && !how.readable;
+    let fold = |squeeze: &Squeeze, index: bool, deadline: Deadline| match ori::Kind::of(squeeze) {
+        Some(_) if ori => {
+            fold_ori(inputs[0], squeeze, how, index, deadline).map_err(|error| (0, error))
+        }
+        _ => fold_unmeasured(inputs, squeeze, how, index, deadline),
+    };
     for squeeze in how.squeeze.candidates() {
         if let Some(waiting) = &mut smallest {
             waiting.texts.buffer(how.buffer_past, folder);
         }
-        let made = match (&squeeze, ori) {
-            (Squeeze::Text, true) => fold_ori(inputs[0], how).map_err(|error| (0, error)),
-            _ => fold_unmeasured(inputs, &squeeze, how, how.index, Deadline::NONE),
-        };
+        let made = fold(&squeeze, how.index, Deadline::NONE);
         match made {
             Ok(made) if smallest.as_ref().is_none_or(|smallest| made.size < smallest.size) => {
                 smallest = Some(made);
@@ -331,7 +380,7 @@ pub(crate) fn fold_each(
         (Some(limit), Indexing::Index(_)) => {
             let deadline = Deadline::after(limit);
             texts.buffer(how.buffer_past, folder);
-            match fold_unmeasured(inputs, &squeeze, how, false, deadline) {
+            match fold(&squeeze, false, deadline) {
                 Ok(plain) if plain.size <= size => {
                     let judged = Judged::Measured { indexed: size, unindexed: plain.size };
                     drop(texts);
@@ -366,13 +415,8 @@ fn fold_unmeasured(
             squeeze::squeeze(input, squeeze, None, index, deadline).map_err(|error| (at, error))
         })
         .collect::<Result<_, _>>()?;
-    let values: BTreeSet<String> =
-        squeezed.iter().flat_map(|squeezed| squeezed.tables.index_values()).collect();
-    let indexing = match (index, values.is_empty()) {
-        (false, _) => Indexing::Off,
-        (true, true) => Indexing::Unneeded,
-        (true, false) => Indexing::Index(Index::new(values).expect("a set holds no value twice")),
-    };
+    let indexing =
+        indexing_of(index, squeezed.iter().flat_map(|squeezed| squeezed.tables.index_values()));
     let texts = squeezed
         .into_iter()
         .enumerate()
@@ -422,20 +466,21 @@ pub fn time_limit(text: &str) -> Result<Duration, String> {
         .map_err(|_| format!("`{text}` is no time this can wait"))
 }
 
-/// `input`, folded with the tables of `previous`, an earlier fold of an earlier version of it, and
-/// with `index`, the index that fold needs, if any. Every line the two have in common folds to the
-/// same body line, and the index stays as it was: what the old tables and index don't hold is
-/// spelled out instead, a little larger. Fold afresh now and then to bring them up to date. The
+/// `input`, folded with the data of `previous`, an earlier fold of an earlier version of it: its
+/// tables, and `index`, the index that fold needs, if any. Every line the two have in common folds
+/// to the same body line, and the index stays as it was: what the old tables and index don't hold
+/// is spelled out instead, a little larger. Fold afresh now and then to bring them up to date. The
 /// squeeze must be the one `previous` was folded with, or [`Squeeze::Auto`], which takes that
-/// one; the alphabet may differ.
-pub fn fold_keeping(
+/// one; the alphabet may differ, but for an `.ori`, whose unit is written in its own: another is
+/// refused ([`FoldError::PreviousAlphabet`]).
+pub fn fold_using_data_of(
     input: &[u8],
     previous: &str,
     index: Option<&Index>,
     how: &Fold,
 ) -> Result<String, FoldError> {
-    if ori::is_ori(previous) {
-        return keeping_ori(input, previous, how);
+    if let Some(kind) = ori::kind_of(previous) {
+        return ori_using_data_of(input, previous, kind, how);
     }
     let folded = container::parse(previous).map_err(FoldError::Previous)?;
     let squeeze = match &how.squeeze {
@@ -453,30 +498,38 @@ pub fn fold_keeping(
     Ok(squeeze::render(name, &squeezed, alphabet, wrap, readable, its_index.as_ref(), inside))
 }
 
-/// [`fold_keeping`] of an `.ori`: `input` folded with the unit of `previous`, in its alphabet,
-/// into an `.ori` holding it. The unit of an `.ori` that names an `.orinv` is in that file, which
-/// [`files::fold_files_like`] reads.
-fn keeping_ori(input: &[u8], previous: &str, how: &Fold) -> Result<String, FoldError> {
-    if !matches!(how.squeeze, Squeeze::Auto(_) | Squeeze::Text) {
-        return Err(FoldError::PreviousSqueeze(ori::SQUEEZE.to_string()));
+/// [`fold_using_data_of`] an `.ori` of `kind`: `input` folded with the unit of `previous`, in its
+/// alphabet, into an `.ori` holding it. The unit of an `.ori` that names an `.orinv` is in that
+/// file, which [`files::fold_files_using_data_of`] reads.
+fn ori_using_data_of(
+    input: &[u8],
+    previous: &str,
+    kind: ori::Kind,
+    how: &Fold,
+) -> Result<String, FoldError> {
+    if !matches!(how.squeeze, Squeeze::Auto(_)) && ori::Kind::of(&how.squeeze) != Some(kind) {
+        return Err(FoldError::PreviousSqueeze(kind.name().to_string()));
     }
     let text = std::str::from_utf8(input)
         .map_err(|error| FoldError::NotText { at: error.valid_up_to() })?;
     let (unit, alphabet) = match ori::read(previous).map_err(FoldError::Previous)? {
-        ori::OriFile::Whole { unit, alphabet, .. } | ori::OriFile::Unit { unit, alphabet } => {
+        ori::OriFile::Whole { unit, alphabet, .. } | ori::OriFile::Unit { unit, alphabet, .. } => {
             (unit, alphabet)
         }
         ori::OriFile::Apart { orinv, .. } => {
             return Err(FoldError::Previous(UnfoldError::NeedsOrinv(orinv)));
         }
     };
-    let lines = parts::fold_keeping(text, &unit, alphabet)?;
-    Ok(ori::whole(&lines, &unit, alphabet))
+    if how.alphabet != alphabet {
+        return Err(FoldError::PreviousAlphabet(alphabet));
+    }
+    let lines = kind.fold_using_data_of(text, &unit, alphabet)?;
+    Ok(ori::whole(kind, &lines, &unit, alphabet))
 }
 
 /// What a folded text holds, given the index it was folded with, if it needs one and doesn't keep
-/// it inside. An `.ori` of the text squeeze unfolds here too, when it holds its unit; one whose
-/// lines were folded together with other files' unfolds with [`ori::unfold`], given their unit.
+/// it inside. An `.ori` unfolds here too, when it holds its unit; one whose lines were folded
+/// together with other files' unfolds with [`ori::unfold`], given their unit.
 pub fn unfold(folded: &str, index: Option<&Index>) -> Result<Vec<u8>, UnfoldError> {
     if ori::is_ori(folded) {
         return ori::unfold(folded, None, usize::MAX).map(String::into_bytes);

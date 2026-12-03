@@ -15,33 +15,79 @@ use super::{Body, Line, Squeezed};
 use crate::bignum::Nat;
 use crate::bits::{BitReader, BitWriter, Bits};
 use crate::container::{self, Folded};
+use crate::deadline::Deadline;
 use crate::error::UnfoldError;
 use crate::escape::{escape, unescape};
+use crate::parallel;
 use std::collections::{BTreeSet, HashMap};
 
 /// Characters in a full segment of a long line.
 const SEGMENT: usize = 256;
 
+/// `text`, each line packed alone, on every core: the characters it uses gathered a chunk of
+/// lines at a time, a set the same however the lines were cut, and then each line packed by them.
 pub(crate) fn squeeze(text: &str) -> Squeezed {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let used = parallel::map(&parallel::chunks(&lines), |range| {
+        let (mut ascii, mut rest) = ([false; 128], BTreeSet::new());
+        for c in lines[range.clone()].iter().flat_map(|line| line.chars()) {
+            match c.is_ascii() {
+                true => ascii[c as usize] = true,
+                false => {
+                    rest.insert(c);
+                }
+            }
+        }
+        let ascii = (0..128u8).filter(|&byte| ascii[byte as usize]).map(char::from);
+        ascii.chain(rest).collect::<Vec<char>>()
+    });
     let chars: Vec<char> =
-        text.chars().filter(|&c| c != '\n').collect::<BTreeSet<char>>().into_iter().collect();
-    let place: HashMap<char, u64> =
-        chars.iter().enumerate().map(|(at, &c)| (c, at as u64)).collect();
+        used.into_iter().flatten().collect::<BTreeSet<char>>().into_iter().collect();
+    let places = Places::of(&chars);
     let base = chars.len().max(2) as u64;
     let width = segment_width(base);
-    let body = text
-        .split('\n')
-        .map(|line| match line.is_empty() {
-            true => Line::Empty,
-            false => {
-                let digits: Vec<u64> = line.chars().map(|c| place[&c]).collect();
-                Line::Bits(pack(&digits, base, width))
-            }
-        })
-        .collect();
+    let body = parallel::each_line(&lines, Deadline::NONE, |line| match line.is_empty() {
+        true => Line::Empty,
+        false => {
+            let digits: Vec<u64> = line.chars().map(|c| places.of_char(c)).collect();
+            Line::Bits(pack(&digits, base, width))
+        }
+    });
+    let body = body.expect("no deadline to pass");
     let mut tables = vec!["=== characters ===".to_string()];
     tables.extend(chars.iter().map(|c| escape(&c.to_string())));
     Squeezed { options: Vec::new(), tables: super::Tables::Lines(tables), body: Body::Lines(body) }
+}
+
+/// Each character's place among the characters a text uses: an ASCII one's, as most are, by its
+/// code, any other's by a map.
+struct Places {
+    ascii: [u64; 128],
+    rest: HashMap<char, u64>,
+}
+
+impl Places {
+    /// The places of `chars`, the characters a text uses, in order.
+    fn of(chars: &[char]) -> Places {
+        let mut places = Places { ascii: [0; 128], rest: HashMap::new() };
+        for (at, &c) in chars.iter().enumerate() {
+            match c.is_ascii() {
+                true => places.ascii[c as usize] = at as u64,
+                false => {
+                    places.rest.insert(c, at as u64);
+                }
+            }
+        }
+        places
+    }
+
+    /// The place of `c`, one of the text's characters.
+    fn of_char(&self, c: char) -> u64 {
+        match c.is_ascii() {
+            true => self.ascii[c as usize],
+            false => self.rest[&c],
+        }
+    }
 }
 
 /// The bits a full segment takes: enough for `base^SEGMENT - 1`.
@@ -190,6 +236,43 @@ mod tests {
             writer.gamma(1);
             writer.write(damaged.reverse_bits() >> 60, 4);
             assert_eq!(unpack(&writer.finish(), 10, segment_width(10)), None, "{damaged}");
+        }
+    }
+
+    /// A text of many chunks packs on every core as it would on one: its characters, gathered a
+    /// chunk at a time, are the whole text's, those only its first or last chunk uses too, and
+    /// each line packs alone by them.
+    #[test]
+    fn a_text_of_many_chunks_packs_as_on_one_core() {
+        let mut text = "only at the start: ☃\n".to_string();
+        for n in 0..40_000u32 {
+            let rare = char::from_u32(0x4e00 + n % 3000).unwrap();
+            text.push_str(&format!("{n} {}{rare}\n", "ab".repeat(n as usize % 9)));
+        }
+        text.push_str("only at the end: 𝄞");
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert!(parallel::chunks(&lines).len() > 2);
+        // One core's way: the characters of the whole text at once, then each line.
+        let chars: Vec<char> =
+            text.chars().filter(|&c| c != '\n').collect::<BTreeSet<char>>().into_iter().collect();
+        let place: HashMap<char, u64> =
+            chars.iter().enumerate().map(|(at, &c)| (c, at as u64)).collect();
+        let base = chars.len() as u64;
+        let squeezed = squeeze(&text);
+        let mut table = vec!["=== characters ===".to_string()];
+        table.extend(chars.iter().map(|c| escape(&c.to_string())));
+        assert!(matches!(&squeezed.tables, super::super::Tables::Lines(lines) if *lines == table));
+        let Body::Lines(body) = &squeezed.body else { unreachable!() };
+        assert_eq!(body.len(), lines.len());
+        for (line, packed) in lines.iter().zip(body) {
+            match packed {
+                Line::Empty => assert!(line.is_empty()),
+                Line::Bits(bits) => {
+                    let digits: Vec<u64> = line.chars().map(|c| place[&c]).collect();
+                    assert_eq!(bits, &pack(&digits, base, segment_width(base)), "{line}");
+                }
+                _ => panic!("pack packs every line"),
+            }
         }
     }
 

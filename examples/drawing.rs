@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let row = rows.len() / 2;
     rows[row] = rows[row].replacen(' ', "▒", 1);
     let repainted = rows.join("\n");
-    let after = orimoji::fold_keeping(repainted.as_bytes(), &before.text, index, &how)?;
+    let after = orimoji::fold_using_data_of(repainted.as_bytes(), &before.text, index, &how)?;
     assert_eq!(orimoji::unfold(&after, index)?, repainted.as_bytes());
     let changed: Vec<usize> = before
         .text

@@ -240,10 +240,10 @@ line can only use what it knows about the others.
 
 A shared code is the best of these: it knows the whole file, and costs each line only its own
 symbols. Its weakness is the rebuild: an edit can shift which symbols are common, and a code learnt
-afresh then changes every line. Folding a new version with the old fold's tables instead (`--like`)
-keeps every unchanged line as it was; what the old tables lack is spelled out through `<esc>`, a
-little larger, until the next fresh fold. A table column coded by distance leans on the row above,
-so an edit there changes its row and the next.
+afresh then changes every line. Folding a new version with the old fold's data instead
+(`--use-fold-data-of`) keeps every unchanged line as it was; what the old tables lack is spelled
+out through `<esc>`, a little larger, until the next fresh fold. A table column coded by distance
+leans on the row above, so an edit there changes its row and the next.
 
 ## Alphabets in git
 

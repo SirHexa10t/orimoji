@@ -5,6 +5,7 @@
 use super::{Body, Line, Squeezed};
 use crate::container::Folded;
 use crate::error::{FoldError, UnfoldError};
+use crate::parallel;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 pub(crate) fn squeeze(input: &[u8], lean: Option<usize>) -> Result<Squeezed, FoldError> {
@@ -16,13 +17,24 @@ pub(crate) fn squeeze(input: &[u8], lean: Option<usize>) -> Result<Squeezed, Fol
             body,
         });
     };
+    // A line leans on the lines above it in the input, never on another line's deflate, so the
+    // lines are deflated on every core, a chunk at a time, the same however they are shared.
     let lines: Vec<&[u8]> = input.split(|&byte| byte == b'\n').collect();
+    let chunks = parallel::chunks_by(&lines, |line| line.len() + 1);
+    let deflated = parallel::map(&chunks, |range| {
+        let mut body = Vec::with_capacity(range.len());
+        for at in range.clone() {
+            let (line, above) = (lines[at], &lines[at.saturating_sub(lean)..at]);
+            body.push(match line.is_empty() {
+                true => Line::Empty,
+                false => Line::Bytes(deflate(line, &dictionary(above))?),
+            });
+        }
+        Ok::<_, FoldError>(body)
+    });
     let mut body = Vec::with_capacity(lines.len());
-    for (at, line) in lines.iter().enumerate() {
-        body.push(match line.is_empty() {
-            true => Line::Empty,
-            false => Line::Bytes(deflate(line, &dictionary(&lines[at.saturating_sub(lean)..at]))?),
-        });
+    for chunk in deflated {
+        body.extend(chunk?);
     }
     Ok(Squeezed {
         options: vec![format!("lean={lean}")],
@@ -129,6 +141,37 @@ pub(crate) fn git_size(data: &[u8]) -> usize {
         match compress.compress_vec(input, &mut out, FlushCompress::Finish) {
             Ok(Status::StreamEnd) | Err(_) => return out.len(),
             Ok(_) => out.reserve(out.capacity().max(1024)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A text of many chunks deflates on every core as it would a line at a time on one, each
+    /// line leaning on the lines above it in the text, however the lines were shared.
+    #[test]
+    fn a_text_of_many_chunks_deflates_as_on_one_core() {
+        let text: String = (0..3000)
+            .map(|n| format!("row {n}\t{}\t{}\n", "words of a row ".repeat(n % 7 + 5), n % 97))
+            .collect();
+        let lines: Vec<&[u8]> = text.as_bytes().split(|&byte| byte == b'\n').collect();
+        assert!(parallel::chunks_by(&lines, |line| line.len() + 1).len() > 1);
+        for lean in [1, 3] {
+            let squeezed = squeeze(text.as_bytes(), Some(lean)).unwrap();
+            let Body::Lines(body) = squeezed.body else { unreachable!() };
+            assert_eq!(body.len(), lines.len());
+            for (at, (line, deflated)) in lines.iter().zip(&body).enumerate() {
+                match deflated {
+                    Line::Empty => assert!(line.is_empty()),
+                    Line::Bytes(bytes) => {
+                        let above = dictionary(&lines[at.saturating_sub(lean)..at]);
+                        assert_eq!(bytes, &deflate(line, &above).unwrap(), "{at}, leaning {lean}");
+                    }
+                    _ => panic!("deflate deflates every line"),
+                }
+            }
         }
     }
 }

@@ -28,6 +28,7 @@
 //!   (see [`super::lengths`]), where a folded file writes a line per symbol.
 
 use super::lengths::{Lengths, LengthsCode};
+use super::scan::{self, CharTable, Known, Scan};
 use super::{Body, Kept, Line, Squeezed, Tables};
 use crate::bits::{BitReader, BitWriter};
 use crate::container::{self, Folded, Line as FileLine};
@@ -36,7 +37,13 @@ use crate::error::{FoldError, UnfoldError};
 use crate::escape::escape;
 use crate::huffman::{self, Decoder, Encoder};
 use crate::index::{Index, read_entry, write_entry};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::parallel;
+use std::collections::{BTreeMap, HashMap};
+
+#[cfg(test)]
+use super::scan::{csi_at, wordy};
+#[cfg(test)]
+use std::collections::HashSet;
 
 /// The most repeats one `<run>` stands for; a longer run is written as several. So a damaged or
 /// hostile file asks for at most this many units per `<run>`, which takes at least two bits.
@@ -56,6 +63,11 @@ pub(crate) enum Symbol {
 pub(crate) struct TextCode {
     symbols: Vec<Symbol>,
     index: HashMap<String, usize>,
+    /// Each character it spells, by its symbol: what a unit of one character is looked up in.
+    characters: CharTable,
+    /// Whether it spells anything longer than a character, which a text's words and escapes are
+    /// then looked up in [`TextCode::index`] for.
+    longer: bool,
     encoder: Encoder,
     decoder: Decoder,
     end: usize,
@@ -109,10 +121,15 @@ impl TableChoices {
 }
 
 /// One step of spelling: a character or escape, or a run of the one before.
+#[cfg(test)]
 enum Event<'a> {
     Unit(&'a str),
     Run(u64),
 }
+
+/// A unit a code lacks, as [`TextCode::write`] numbers it: this bit, and the character's code
+/// point. Every other unit is its symbol's place.
+const MISSING: u32 = 1 << 31;
 
 impl TextCode {
     /// The code that spells `strings` in the fewest bits; with `index`, words and escapes that pay
@@ -121,7 +138,6 @@ impl TextCode {
     pub(crate) fn learn<'a, I>(strings: I, index: bool) -> Self
     where
         I: IntoIterator<Item = &'a str>,
-        I::IntoIter: Clone,
     {
         Self::learn_within(strings, index, Deadline::NONE).expect("no deadline to pass")
     }
@@ -134,26 +150,17 @@ impl TextCode {
     ) -> Result<Self, FoldError>
     where
         I: IntoIterator<Item = &'a str>,
-        I::IntoIter: Clone,
     {
-        let strings = strings.into_iter();
-        let known = known_tokens(strings.clone(), index, deadline)?;
-        let (mut counts, mut ends, mut runs) = (HashMap::<&str, u64>::new(), 0u64, 0u64);
-        for (at, string) in strings.enumerate() {
-            deadline.check_at(at)?;
-            for event in events(&units(string, |token| known.contains(token))) {
-                match event {
-                    Event::Unit(unit) => *counts.entry(unit).or_default() += 1,
-                    Event::Run(_) => runs += 1,
-                }
-            }
-            ends += 1;
-        }
-        let mut texts: Vec<(&str, u64)> = counts.into_iter().collect();
+        let strings: Vec<&str> = strings.into_iter().collect();
+        let scan = read(&strings, index, deadline)?;
+        // Every run of three or more alike is written as one, as a folded file's code writes it.
+        let (spelled, runs, _) = scan.planned(LONGEST_RUN, |_, _| true);
+        let mut texts: Vec<(&str, u64)> =
+            scan.units.iter().copied().zip(spelled).filter(|&(_, count)| count > 0).collect();
         texts.sort_unstable();
         let mut symbols = vec![Symbol::End, Symbol::Esc, Symbol::Run];
         // Every symbol gets a code, used or not, so that a later fold can keep this table.
-        let mut weights = vec![ends.max(1), 1, runs + 1];
+        let mut weights = vec![scan.lines.max(1), 1, runs + 1];
         for (text, count) in texts {
             symbols.push(Symbol::Text(text.to_string()));
             weights.push(count);
@@ -163,6 +170,10 @@ impl TextCode {
     }
 
     fn new(symbols: Vec<Symbol>, lengths: Vec<u32>) -> Option<Self> {
+        // A unit it lacks is numbered past every symbol's place (see [`MISSING`]).
+        if symbols.len() >= MISSING as usize {
+            return None;
+        }
         let decoder = Decoder::new(&lengths)?;
         let encoder = Encoder::new(lengths)?;
         let find = |wanted: &Symbol| symbols.iter().position(|symbol| symbol == wanted);
@@ -175,8 +186,30 @@ impl TextCode {
                 _ => None,
             })
             .collect();
+        let (mut characters, mut longer) = (CharTable::new(), false);
+        for (at, symbol) in symbols.iter().enumerate() {
+            if let Symbol::Text(text) = symbol {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => characters.insert(c, at as u32),
+                    _ => longer = true,
+                }
+            }
+        }
         let (counts, per_run) = (CountCode::GAMMA, false);
-        Some(Self { symbols, index, encoder, decoder, end, esc, run, counts, per_run })
+        Some(Self {
+            symbols,
+            index,
+            characters,
+            longer,
+            encoder,
+            decoder,
+            end,
+            esc,
+            run,
+            counts,
+            per_run,
+        })
     }
 
     /// The symbols longer than a character: the words and escapes it indexed.
@@ -190,35 +223,63 @@ impl TextCode {
             .collect()
     }
 
-    /// Spells `text`, then `<end>`.
+    /// Spells `text`, then `<end>`: each unit, and three or more alike in a row as the first and
+    /// a `<run>` of the rest, where the run pays (every one, in a folded file's code).
     pub(crate) fn write(&self, writer: &mut BitWriter, text: &str) {
-        let known = |token: &str| self.index.contains_key(token);
-        let units = units(text, known);
-        let events = match self.per_run {
-            true => plan(&units, self.longest_run(), |unit, same| self.run_pays(unit, same)),
-            false => events(&units),
+        let longest = match self.per_run {
+            true => self.longest_run(),
+            false => LONGEST_RUN,
         };
-        for event in events {
-            match event {
-                Event::Unit(unit) => match self.index.get(unit) {
-                    Some(&symbol) => self.encoder.write(writer, symbol),
-                    None => {
-                        let esc = self.esc.expect("every table this orimoji writes has <esc>");
-                        self.encoder.write(writer, esc);
-                        let c = unit.chars().next().expect("a unit is never empty");
-                        writer.gamma(c as u64 + 1);
+        scan::segments(
+            text,
+            self.longer,
+            |token| self.index.get(token).map(|&symbol| symbol as u32),
+            |c, _| self.characters.get(c).unwrap_or(MISSING | c as u32),
+            |unit, n| {
+                let mut left = n;
+                while left > 0 {
+                    self.write_unit(writer, unit);
+                    let same = (left - 1).min(longest);
+                    let pays = || !self.per_run || self.run_pays_bits(self.bits_of(unit), same);
+                    match same >= 2 && pays() {
+                        true => {
+                            match self.run {
+                                Some(run) => self.encoder.write(writer, run),
+                                None => unreachable!("every table this orimoji writes has <run>"),
+                            }
+                            self.counts.write(writer, same - 2);
+                            left -= 1 + same;
+                        }
+                        false => left -= 1,
                     }
-                },
-                Event::Run(repeats) => {
-                    match self.run {
-                        Some(run) => self.encoder.write(writer, run),
-                        None => unreachable!("every table this orimoji writes has <run>"),
-                    }
-                    self.counts.write(writer, repeats - 2);
                 }
+            },
+        );
+        self.encoder.write(writer, self.end);
+    }
+
+    /// Writes `unit`, numbered as [`TextCode::write`] numbers it: its symbol, or `<esc>` and its
+    /// code point.
+    fn write_unit(&self, writer: &mut BitWriter, unit: u32) {
+        match unit & MISSING {
+            0 => self.encoder.write(writer, unit as usize),
+            _ => {
+                let esc = self.esc.expect("every table this orimoji writes has <esc>");
+                self.encoder.write(writer, esc);
+                writer.gamma((unit & !MISSING) as u64 + 1);
             }
         }
-        self.encoder.write(writer, self.end);
+    }
+
+    /// The bits `unit`, numbered as [`TextCode::write`] numbers it, costs.
+    fn bits_of(&self, unit: u32) -> u64 {
+        match unit & MISSING {
+            0 => self.encoder.length(unit as usize) as u64,
+            _ => {
+                let esc = self.esc.map_or(0, |esc| self.encoder.length(esc)) as u64;
+                esc + gamma_bits((unit & !MISSING) as u64 + 1) as u64
+            }
+        }
     }
 
     /// What [`TextCode::write`] spelled, or `None` where the bits don't spell it.
@@ -281,12 +342,18 @@ impl TextCode {
     /// Whether `same` more of `unit` cost fewer bits, or as many, as a `<run>` than written again.
     /// A count past the last bucket of a code learnt from shorter runs is weighed as Elias gamma
     /// writes it, as the code learnt next will give it a bucket.
+    #[cfg(test)]
     fn run_pays(&self, unit: &str, same: u64) -> bool {
+        self.run_pays_bits(self.unit_bits(unit), same)
+    }
+
+    /// [`TextCode::run_pays`], for a unit that costs `unit_bits`.
+    fn run_pays_bits(&self, unit_bits: u64, same: u64) -> bool {
         let run = self.run.map_or(0, |run| self.encoder.length(run)) as u64;
         let unary = CountCode { k: self.counts.k, buckets: None };
         let count = self.counts.bits(same - 2).or_else(|| unary.bits(same - 2));
         let count = count.expect("unary writes any count") as u64;
-        run + count <= same * self.unit_bits(unit)
+        run + count <= same * unit_bits
     }
 
     /// The bits `unit` costs: its code, or `<esc>` and its code point.
@@ -305,16 +372,18 @@ impl TextCode {
     /// again from where its runs pay, until that settles, with its counts in the code that writes
     /// them shortest. Its symbols are in a compact table's order: `<end>`, `<esc>`, `<run>`, the
     /// characters by code point, then the longer texts, in order, which is the index's.
+    #[cfg(test)]
     pub(crate) fn learn_for_parts(strings: &[&str], index: bool) -> Self {
-        let known = known_tokens(strings.iter().copied(), index, Deadline::NONE)
-            .expect("no deadline to pass");
-        let units: Vec<Vec<&str>> =
-            strings.iter().map(|string| units(string, |token| known.contains(token))).collect();
-        let mut code = Self::planned(&units, None);
+        Self::learnt_for_parts(&read(strings, index, Deadline::NONE).expect("no deadline to pass"))
+    }
+
+    /// [`TextCode::learn_for_parts`], from the lines as `scan` read them.
+    pub(crate) fn learnt_for_parts(scan: &Scan<'_>) -> Self {
+        let mut code = Self::planned(scan, None);
         // Each round weighs the runs under the code before it. It settles in a round or two; the
         // limit only bounds a code that would flip between two forever.
         for _ in 0..4 {
-            let next = Self::planned(&units, Some(&code));
+            let next = Self::planned(scan, Some(&code));
             if next.same_code_as(&code) {
                 break;
             }
@@ -323,40 +392,34 @@ impl TextCode {
         code
     }
 
-    /// The code that spells `lines` of units, its runs where `under` says they pay (all of them,
-    /// without one), its counts in the code that writes them shortest.
-    fn planned(lines: &[Vec<&str>], under: Option<&TextCode>) -> Self {
-        let (mut counts, mut runs, mut ends) = (BTreeMap::<&str, u64>::new(), 0u64, 0u64);
-        let mut values = Vec::new();
-        for line in lines {
-            let events = match under {
-                Some(code) => plan(line, LONGEST_RUN, |unit, same| code.run_pays(unit, same)),
-                None => events(line),
-            };
-            for event in events {
-                match event {
-                    Event::Unit(unit) => *counts.entry(unit).or_default() += 1,
-                    Event::Run(repeats) => {
-                        runs += 1;
-                        values.push(repeats - 2);
-                    }
-                }
+    /// The code that spells the lines `scan` read, its runs where `under` says they pay (all of
+    /// them, without one), its counts in the code that writes them shortest.
+    fn planned(scan: &Scan<'_>, under: Option<&TextCode>) -> Self {
+        let (spelled, runs, counts) = match under {
+            None => scan.planned(LONGEST_RUN, |_, _| true),
+            Some(code) => {
+                let bits: Vec<u64> = scan.units.iter().map(|unit| code.unit_bits(unit)).collect();
+                scan.planned(LONGEST_RUN, |unit, same| {
+                    code.run_pays_bits(bits[unit as usize], same)
+                })
             }
-            ends += 1;
-        }
+        };
+        let mut units: Vec<(&str, u64)> =
+            scan.units.iter().copied().zip(spelled).filter(|&(_, count)| count > 0).collect();
+        units.sort_unstable();
         // Characters, then longer texts: each group in order, as a compact table lists them.
         let (characters, texts): (Vec<_>, Vec<_>) =
-            counts.into_iter().partition(|(unit, _)| unit.chars().nth(1).is_none());
+            units.into_iter().partition(|(unit, _)| unit.chars().nth(1).is_none());
         let mut symbols = vec![Symbol::End, Symbol::Esc, Symbol::Run];
         // Every symbol gets a code, used or not, so that a later fold can keep this table.
-        let mut weights = vec![ends.max(1), 1, runs + 1];
+        let mut weights = vec![scan.lines.max(1), 1, runs + 1];
         for (unit, count) in characters.into_iter().chain(texts) {
             symbols.push(Symbol::Text(unit.to_string()));
             weights.push(count);
         }
         let code = Self::new(symbols, huffman::lengths(&weights))
             .expect("Huffman lengths make a prefix code");
-        Self { counts: CountCode::cheapest(&values), per_run: true, ..code }
+        Self { counts: CountCode::cheapest_of(&counts), per_run: true, ..code }
     }
 
     /// Whether `other` spells every symbol in the same bits, its counts too.
@@ -659,19 +722,31 @@ impl CountCode {
     /// The code that writes `counts` in the fewest bits, the length of its buckets' code counted
     /// against it: each `k` up to [`MOST_LOW_BITS`], the buckets in unary or coded. On a tie, unary
     /// and the smaller `k`. No counts at all, Elias gamma.
+    #[cfg(test)]
     fn cheapest(counts: &[u64]) -> CountCode {
+        let mut many: HashMap<u64, u64> = HashMap::new();
+        for &count in counts {
+            *many.entry(count).or_default() += 1;
+        }
+        Self::cheapest_of(&many)
+    }
+
+    /// [`CountCode::cheapest`], for counts given as how many times each comes.
+    fn cheapest_of(counts: &HashMap<u64, u64>) -> CountCode {
         let mut best = (u64::MAX, CountCode::GAMMA);
         for k in 0..=MOST_LOW_BITS {
             let unary = CountCode { k, buckets: None };
-            let buckets: Vec<u32> = counts.iter().map(|&count| unary.split(count).0).collect();
-            let size: u64 = buckets.iter().map(|&bucket| (2 * bucket + 1 + k) as u64).sum();
+            let buckets: Vec<(u32, u64)> =
+                counts.iter().map(|(&count, &many)| (unary.split(count).0, many)).collect();
+            let size: u64 =
+                buckets.iter().map(|&(bucket, many)| (2 * bucket + 1 + k) as u64 * many).sum();
             if size < best.0 {
                 best = (size, unary);
             }
-            let Some(&last) = buckets.iter().max() else { continue };
+            let Some(last) = buckets.iter().map(|&(bucket, _)| bucket).max() else { continue };
             let mut weights = vec![1u64; last as usize + 1];
-            for &bucket in &buckets {
-                weights[bucket as usize] += 1;
+            for &(bucket, many) in &buckets {
+                weights[bucket as usize] += many;
             }
             let lengths = huffman::lengths(&weights);
             let table =
@@ -679,7 +754,7 @@ impl CountCode {
             let size: u64 = table
                 + buckets
                     .iter()
-                    .map(|&bucket| (lengths[bucket as usize] + bucket + k) as u64)
+                    .map(|&(bucket, many)| (lengths[bucket as usize] + bucket + k) as u64 * many)
                     .sum::<u64>();
             if size < best.0 {
                 let coded = Encoder::new(lengths.clone()).zip(Decoder::new(&lengths));
@@ -714,46 +789,37 @@ fn golomb_bits(value: u64, k: u32) -> u64 {
     gamma_bits((value >> k) + 1) as u64 + k as u64
 }
 
-/// How often each word and escape of `text` comes, as [`known_tokens`] counts them: those that
-/// could be worth a symbol of their own.
-pub(crate) fn tokens(text: &str) -> BTreeMap<&str, u64> {
-    let mut tokens = BTreeMap::new();
-    for line in text.split('\n') {
-        let words = line.split(|c: char| !wordy(c)).filter(|word| word.chars().nth(1).is_some());
-        for token in csi_tokens(line).chain(words) {
-            *tokens.entry(token).or_default() += 1;
-        }
+/// `strings` read as a code learns them: as characters, or, with `index`, with the words and
+/// escapes worth a symbol of their own as one unit each. Given up past `deadline`.
+fn read<'a>(strings: &[&'a str], index: bool, deadline: Deadline) -> Result<Scan<'a>, FoldError> {
+    let (characters, known) = read_plain(strings, index, deadline)?;
+    match known.is_empty() {
+        true => Ok(characters),
+        false => read_indexed(strings, &known, deadline),
     }
-    tokens
 }
 
-/// The words and escapes in `strings` worth a symbol of their own, if asked to index at all.
-fn known_tokens<'a>(
-    strings: impl Iterator<Item = &'a str>,
+/// `strings` read as characters, every unit one, as a code without an index learns them; and,
+/// with `index`, the words and escapes worth a symbol of their own, which a code with an index
+/// reads as one unit each ([`read_indexed`]): none, and the two codes are one. Given up past
+/// `deadline`.
+pub(crate) fn read_plain<'a>(
+    strings: &[&'a str],
     index: bool,
     deadline: Deadline,
-) -> Result<HashSet<&'a str>, FoldError> {
-    let mut tokens: HashMap<&str, u64> = HashMap::new();
-    if index {
-        for (at, string) in strings.enumerate() {
-            deadline.check_at(at)?;
-            let words =
-                string.split(|c: char| !wordy(c)).filter(|word| word.chars().nth(1).is_some());
-            for token in csi_tokens(string).chain(words) {
-                *tokens.entry(token).or_default() += 1;
-            }
-        }
-    }
-    Ok(tokens
-        .into_iter()
-        .filter(|&(token, count)| worth_a_symbol(token, count))
-        .map(|(token, _)| token)
-        .collect())
+) -> Result<(Scan<'a>, Known<'a>), FoldError> {
+    let (characters, tokens) = scan::scan(strings, &Known::none(), index, deadline)?;
+    Ok((characters, Known::worth(&tokens)))
 }
 
-/// Whether `c` is part of a word.
-fn wordy(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// `strings` read with the words and escapes of `known` as one unit each. Given up past
+/// `deadline`.
+pub(crate) fn read_indexed<'a>(
+    strings: &[&'a str],
+    known: &Known<'a>,
+    deadline: Deadline,
+) -> Result<Scan<'a>, FoldError> {
+    Ok(scan::scan(strings, known, false, deadline)?.0)
 }
 
 /// Whether a word or escape seen `count` times saves, as one symbol, at least twice the space its
@@ -761,30 +827,18 @@ fn wordy(c: char) -> bool {
 /// the body at a sixth of a byte, as in base64.
 pub(crate) fn worth_a_symbol(token: &str, count: u64) -> bool {
     let saved = count as f64 * (token.chars().count() as f64 * 5.0 - 12.0) / 6.0;
-    saved >= 2.0 * (escape(token).len() as f64 + 4.0)
+    // Escaped, a token is never shorter: what can't pay for its own bytes needn't be escaped.
+    saved >= 2.0 * (token.len() as f64 + 4.0) && saved >= 2.0 * (escape(token).len() as f64 + 4.0)
 }
 
 /// The CSI sequences in `text`: `ESC [`, parameter bytes, intermediate bytes, a final byte.
+#[cfg(test)]
 fn csi_tokens(text: &str) -> impl Iterator<Item = &str> + '_ {
     text.match_indices('\u{1b}').filter_map(move |(at, _)| csi_at(text, at))
 }
 
-fn csi_at(text: &str, at: usize) -> Option<&str> {
-    let bytes = text.as_bytes();
-    if bytes.get(at + 1) != Some(&b'[') {
-        return None;
-    }
-    let mut end = at + 2;
-    while bytes.get(end).is_some_and(|byte| (0x30..=0x3F).contains(byte)) {
-        end += 1;
-    }
-    while bytes.get(end).is_some_and(|byte| (0x20..=0x2F).contains(byte)) {
-        end += 1;
-    }
-    bytes.get(end).filter(|byte| (0x40..=0x7E).contains(*byte)).map(|_| &text[at..=end])
-}
-
 /// `text` as its units: its characters, with each known escape and known whole word as one.
+#[cfg(test)]
 fn units(text: &str, known: impl Fn(&str) -> bool) -> Vec<&str> {
     let mut units = Vec::with_capacity(text.len());
     let (mut at, mut after_word) = (0, false);
@@ -822,19 +876,20 @@ pub(crate) struct Tally<'a> {
 }
 
 impl<'a> Tally<'a> {
-    /// The tally of `text`'s lines, the empty ones left out, as the code is learnt.
-    pub(crate) fn of(text: &'a str, known: &HashSet<&str>) -> Self {
-        let mut tally = Self::default();
-        for line in text.split('\n').filter(|line| !line.is_empty()) {
-            for event in events(&units(line, |token| known.contains(token))) {
-                match event {
-                    Event::Unit(unit) => *tally.units.entry(unit).or_default() += 1,
-                    Event::Run(_) => tally.runs += 1,
-                }
-            }
-            tally.ends += 1;
-        }
-        tally
+    /// The tally of `text`'s lines, the empty ones left out, as the code is learnt, spelling the
+    /// words and escapes of `known` as one symbol each.
+    pub(crate) fn of(text: &'a str, known: &Known<'a>) -> Self {
+        let lines: Vec<&'a str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+        let scan = scan::scan(&lines, known, false, Deadline::NONE);
+        Self::read(&scan.expect("no deadline to pass").0)
+    }
+
+    /// The tally of the lines `scan` read.
+    pub(crate) fn read(scan: &Scan<'a>) -> Self {
+        let (spelled, runs, _) = scan.planned(LONGEST_RUN, |_, _| true);
+        let units =
+            scan.units.iter().copied().zip(spelled).filter(|&(_, count)| count > 0).collect();
+        Self { units, runs, ends: scan.lines }
     }
 
     /// How many symbols it spells: its units, its runs, and an `<end>` a line.
@@ -844,6 +899,7 @@ impl<'a> Tally<'a> {
 }
 
 /// Units, with three or more alike in a row written as the first and a run of the rest.
+#[cfg(test)]
 fn events<'a>(units: &[&'a str]) -> Vec<Event<'a>> {
     plan(units, LONGEST_RUN, |_, _| true)
 }
@@ -851,6 +907,7 @@ fn events<'a>(units: &[&'a str]) -> Vec<Event<'a>> {
 /// Units, with three or more alike in a row written as the first and a run of the rest where
 /// `run_pays` says so for that unit and that many more, and the rest written again, each weighed
 /// in its turn. A run is never longer than `longest` repeats; a longer one is written as several.
+#[cfg(test)]
 fn plan<'a>(
     units: &[&'a str],
     longest: u64,
@@ -890,18 +947,14 @@ pub(crate) fn squeeze(
             TextCode::learn_within(strings, index, deadline)?
         }
     };
-    let mut body = Vec::with_capacity(lines.len());
-    for (at, line) in lines.iter().enumerate() {
-        deadline.check_at(at)?;
-        body.push(match line.is_empty() {
-            true => Line::Empty,
-            false => {
-                let mut writer = BitWriter::new();
-                code.write(&mut writer, line);
-                Line::Bits(writer.finish())
-            }
-        });
-    }
+    let body = parallel::each_line(&lines, deadline, |line| match line.is_empty() {
+        true => Line::Empty,
+        false => {
+            let mut writer = BitWriter::new();
+            code.write(&mut writer, line);
+            Line::Bits(writer.finish())
+        }
+    })?;
     Ok(Squeezed { options: Vec::new(), tables: Tables::Text(code), body: Body::Lines(body) })
 }
 
@@ -1186,6 +1239,229 @@ mod tests {
                 "{says}: {refused:?}"
             );
         }
+    }
+
+    /// The words and escapes worth a symbol, as they were first found: every word and escape of
+    /// every string counted in a map, and each weighed with its escaped text.
+    fn first_known<'a>(strings: &[&'a str], index: bool) -> HashSet<&'a str> {
+        let mut tokens: HashMap<&str, u64> = HashMap::new();
+        for string in strings.iter().filter(|_| index) {
+            let words =
+                string.split(|c: char| !wordy(c)).filter(|word| word.chars().nth(1).is_some());
+            for token in csi_tokens(string).chain(words) {
+                *tokens.entry(token).or_default() += 1;
+            }
+        }
+        let worth = |token: &str, count: u64| {
+            let saved = count as f64 * (token.chars().count() as f64 * 5.0 - 12.0) / 6.0;
+            saved >= 2.0 * (escape(token).len() as f64 + 4.0)
+        };
+        tokens.into_iter().filter(|&(token, count)| worth(token, count)).map(|(t, _)| t).collect()
+    }
+
+    /// [`TextCode::learn`] as it was first written: every string split into a list of units, and
+    /// the units counted in a map.
+    fn first_learn(strings: &[&str], index: bool) -> TextCode {
+        let known = first_known(strings, index);
+        let (mut counts, mut runs) = (HashMap::<&str, u64>::new(), 0u64);
+        for string in strings {
+            for event in events(&units(string, |token| known.contains(token))) {
+                match event {
+                    Event::Unit(unit) => *counts.entry(unit).or_default() += 1,
+                    Event::Run(_) => runs += 1,
+                }
+            }
+        }
+        let mut texts: Vec<(&str, u64)> = counts.into_iter().collect();
+        texts.sort_unstable();
+        let mut symbols = vec![Symbol::End, Symbol::Esc, Symbol::Run];
+        let mut weights = vec![(strings.len() as u64).max(1), 1, runs + 1];
+        for (text, count) in texts {
+            symbols.push(Symbol::Text(text.to_string()));
+            weights.push(count);
+        }
+        TextCode::new(symbols, huffman::lengths(&weights)).unwrap()
+    }
+
+    /// [`TextCode::learn_for_parts`] as it was first written: every round over the lists of units.
+    fn first_learn_for_parts(strings: &[&str], index: bool) -> TextCode {
+        let known = first_known(strings, index);
+        let lines: Vec<Vec<&str>> =
+            strings.iter().map(|string| units(string, |token| known.contains(token))).collect();
+        let planned = |under: Option<&TextCode>| {
+            let (mut counts, mut runs, mut values) = (BTreeMap::<&str, u64>::new(), 0u64, vec![]);
+            for line in &lines {
+                let events = match under {
+                    Some(code) => plan(line, LONGEST_RUN, |unit, same| code.run_pays(unit, same)),
+                    None => events(line),
+                };
+                for event in events {
+                    match event {
+                        Event::Unit(unit) => *counts.entry(unit).or_default() += 1,
+                        Event::Run(repeats) => {
+                            runs += 1;
+                            values.push(repeats - 2);
+                        }
+                    }
+                }
+            }
+            let (characters, texts): (Vec<_>, Vec<_>) =
+                counts.into_iter().partition(|(unit, _)| unit.chars().nth(1).is_none());
+            let mut symbols = vec![Symbol::End, Symbol::Esc, Symbol::Run];
+            let mut weights = vec![(lines.len() as u64).max(1), 1, runs + 1];
+            for (unit, count) in characters.into_iter().chain(texts) {
+                symbols.push(Symbol::Text(unit.to_string()));
+                weights.push(count);
+            }
+            let code = TextCode::new(symbols, huffman::lengths(&weights)).unwrap();
+            TextCode { counts: CountCode::cheapest(&values), per_run: true, ..code }
+        };
+        let mut code = planned(None);
+        for _ in 0..4 {
+            let next = planned(Some(&code));
+            if next.same_code_as(&code) {
+                break;
+            }
+            code = next;
+        }
+        code
+    }
+
+    /// [`TextCode::write`] as it was first written: the line split into a list of units, each
+    /// looked up in the index.
+    fn first_write(code: &TextCode, text: &str) -> Bits {
+        let mut writer = BitWriter::new();
+        let units = units(text, |token| code.index.contains_key(token));
+        let events = match code.per_run {
+            true => plan(&units, code.longest_run(), |unit, same| code.run_pays(unit, same)),
+            false => events(&units),
+        };
+        for event in events {
+            match event {
+                Event::Unit(unit) => match code.index.get(unit) {
+                    Some(&symbol) => code.encoder.write(&mut writer, symbol),
+                    None => {
+                        code.encoder.write(&mut writer, code.esc.unwrap());
+                        writer.gamma(unit.chars().next().unwrap() as u64 + 1);
+                    }
+                },
+                Event::Run(repeats) => {
+                    code.encoder.write(&mut writer, code.run.unwrap());
+                    code.counts.write(&mut writer, repeats - 2);
+                }
+            }
+        }
+        code.encoder.write(&mut writer, code.end);
+        writer.finish()
+    }
+
+    /// Lines that try every turn reading units can take: escapes known and not, words right after
+    /// an escape that ends in a letter, runs of words, escapes and characters, runs longer than a
+    /// run may be, scripts of all widths, and what only looks like an escape.
+    fn tricky_lines() -> String {
+        let colour = "\u{1b}[38;2;226;57;57m";
+        let mut lines = Vec::new();
+        for i in 0..40 {
+            lines.push(format!(
+                "{colour}Hello{colour}World \u{1b}[0mHello \u{1b}[0m\u{1b}[0m\u{1b}[0m x"
+            ));
+            lines
+                .push(format!("Simulator Simulator{i} a[0m b[1mm \u{1b}[0mmm \u{1b}[1@x 57mHello"));
+            lines.push(format!(
+                "___ __ _ ab12 12ab {} ééé 😀😀😀😀 白猫骑士 ⣿⣿⣿⣿⡇",
+                "-".repeat(i % 7)
+            ));
+            lines.push(format!("{}x{}", "=".repeat(3 * i), "\u{1b}[0m".repeat(i % 5)));
+        }
+        lines.push("-".repeat(3 * LONGEST_RUN as usize + 5));
+        lines.push("\u{1b}[".to_string());
+        lines.push("\u{1b}[0".to_string());
+        lines.join("\n")
+    }
+
+    /// The scan learns every code the lists of units learnt, symbol for symbol and length for
+    /// length, and every code spells every line in the very bits it did: its own text's lines,
+    /// and every other text's, whose characters it lacks. A table no fold writes, which spells an
+    /// escape's look-alike, spells the same too.
+    #[test]
+    fn the_scan_learns_and_spells_as_the_lists_of_units_did() {
+        let data = |name: &str| {
+            let path = format!("{}/examples/data/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(path).unwrap()
+        };
+        let mut texts = vec![
+            tricky_lines(),
+            data("steam-games-excerpt.tsv"),
+            data("long_ascii_anime_postergirl.txt"),
+            data("small_braille_kirino.txt"),
+            data("small_filled_blocks_miku.txt"),
+            (1..=8).map(|n| data(&format!("biblical_text_multiple/chapter_{n:02}.txt"))).collect(),
+        ];
+        texts.push(String::new());
+        let mut codes = Vec::new();
+        for text in &texts {
+            let strings: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+            for index in [false, true] {
+                let learnt = TextCode::learn(strings.iter().copied(), index);
+                let first = first_learn(&strings, index);
+                assert_eq!(learnt.symbols, first.symbols);
+                assert_eq!(learnt.encoder.lengths(), first.encoder.lengths());
+                let parts = TextCode::learn_for_parts(&strings, index);
+                assert!(parts.same_code_as(&first_learn_for_parts(&strings, index)));
+                codes.extend([learnt, parts]);
+            }
+        }
+        let lengths = huffman::lengths(&[1; 7]);
+        let names = ["<end>", "<esc>", "<run>", "a", "[", "a[0m", "Hello"];
+        let table: Vec<String> =
+            names.iter().zip(&lengths).map(|(name, length)| format!("{length}\t{name}")).collect();
+        let lines: Vec<FileLine<'_>> =
+            table.iter().enumerate().map(|(at, text)| FileLine { number: at + 1, text }).collect();
+        codes.push(TextCode::from_table(&lines, None).unwrap());
+        texts.push("xa[0m Hello a[0ma[0ma[0m aHello Hellos".to_string());
+        for code in &codes {
+            for line in texts.iter().flat_map(|text| text.split('\n')) {
+                let mut writer = BitWriter::new();
+                code.write(&mut writer, line);
+                let bits = writer.finish();
+                assert!(bits == first_write(code, line), "{line:?}");
+            }
+        }
+    }
+
+    /// A text's tally from the scan is the tally the lists of units made: every unit, its runs and
+    /// its lines, with no word known and with every word worth a symbol known.
+    #[test]
+    fn a_tally_is_what_the_lists_of_units_counted() {
+        let text = tricky_lines();
+        let strings: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+        for known in [HashSet::new(), first_known(&strings, true)] {
+            let mut first = Tally::default();
+            for line in &strings {
+                for event in events(&units(line, |token| known.contains(token))) {
+                    match event {
+                        Event::Unit(unit) => *first.units.entry(unit).or_default() += 1,
+                        Event::Run(_) => first.runs += 1,
+                    }
+                }
+                first.ends += 1;
+            }
+            let tally = Tally::of(&text, &Known::new(known.iter().copied()));
+            assert_eq!(
+                (tally.units, tally.runs, tally.ends),
+                (first.units, first.runs, first.ends)
+            );
+        }
+        let tokens = scan::Read::of(&strings, true, Deadline::NONE).unwrap().tokens;
+        let mut first: BTreeMap<&str, u64> = BTreeMap::new();
+        for line in &strings {
+            let words =
+                line.split(|c: char| !wordy(c)).filter(|word| word.chars().nth(1).is_some());
+            for token in csi_tokens(line).chain(words) {
+                *first.entry(token).or_default() += 1;
+            }
+        }
+        assert_eq!(tokens.iter().collect::<BTreeMap<_, _>>(), first);
     }
 
     #[test]

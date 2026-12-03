@@ -1,6 +1,6 @@
 //! Files folded and unfolded beside themselves and over themselves.
 
-use orimoji::files::{self, FilesError, FoldedFiles, Output};
+use orimoji::files::{self, FilesError, FoldedFiles, Output, Sharing};
 use orimoji::{Alphabet, Fold, Judged, Squeeze, TableOptions, UnfoldError};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -193,10 +193,12 @@ fn rows(offset: usize) -> String {
     (0..300).map(|i| format!("{}\t{}\n", i + offset, ["Valve", "Bethesda"][i % 2])).collect()
 }
 
+/// A table and a drawing, which fold each alone, the table measuring its index.
 #[test]
 fn folds_waiting_to_be_weighed_are_buffered_beside_the_files_and_leave_nothing_behind() {
     let dir = scratch("buffered");
-    let paths = [put(&dir, "a.tsv", rows(0)), put(&dir, "b.tsv", rows(1000))];
+    let paths =
+        [put(&dir, "a.tsv", rows(0)), put(&dir, "b.txt", example("small_braille_kirino.txt"))];
     let how = Fold {
         buffer_past: 0,
         ..Fold::new(Squeeze::Auto(TableOptions::default()), Alphabet::Base64Url)
@@ -210,24 +212,27 @@ fn folds_waiting_to_be_weighed_are_buffered_beside_the_files_and_leave_nothing_b
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
-    assert_eq!(left, ["a.tsv", "a.tsv.folded", "b.tsv", "b.tsv.folded"]);
+    assert_eq!(left, ["a.tsv", "a.tsv.ori", "b.txt", "b.txt.ori"]);
     for path in &paths {
         std::fs::remove_file(path).unwrap();
     }
     files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
-    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), rows(1000));
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), rows(0));
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), example("small_braille_kirino.txt"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Auto folds each file the way that takes least alone, and the text files among them that take
-/// less sharing one unit together: chapters into `.ori` files and an `.orinv`, a table as a table,
-/// and a drawing into an `.ori` of its own.
+/// Auto folds each file the way that takes least alone, and then together those that take less
+/// sharing one unit: the files it folded as tables by the table squeeze, and the rest of the text
+/// files by the text squeeze. Chapters into `.ori` files and an `.orinv`, halves of a table into
+/// `.ori` files and an `.orinv` of their own, and a drawing into an `.ori` of its own.
 #[test]
-fn auto_folds_together_the_text_files_that_share_and_the_rest_as_it_chose() {
+fn auto_folds_together_the_tables_and_the_texts_that_share_each_by_their_squeeze() {
     let dir = scratch("auto");
     let mut paths: Vec<PathBuf> = chapters(&dir, 3).into_iter().map(|(path, _)| path).collect();
     paths.push(put(&dir, "listing.tsv", rows(0)));
     paths.push(put(&dir, "drawing.txt", example("small_braille_kirino.txt")));
+    paths.push(put(&dir, "more.tsv", rows(1000)));
     let how = Fold::new(Squeeze::Auto(TableOptions::default()), Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
     let names: Vec<String> = folded
@@ -237,18 +242,54 @@ fn auto_folds_together_the_text_files_that_share_and_the_rest_as_it_chose() {
         .collect();
     assert_eq!(
         names,
-        ["a.txt.ori", "b.txt.ori", "c.txt.ori", "listing.tsv.folded", "drawing.txt.ori"]
+        [
+            "a.txt.ori",
+            "b.txt.ori",
+            "c.txt.ori",
+            "listing.tsv.ori",
+            "drawing.txt.ori",
+            "more.tsv.ori"
+        ]
     );
-    assert_eq!(sharing_of(&folded), folded.written[..3]);
     let name = dir.file_name().unwrap().to_string_lossy();
-    assert_eq!(orinv_of(&folded), Some(dir.join(format!("{name}.orinv"))));
-    // Told where, the .orinv goes there.
+    let w = &folded.written;
+    assert_eq!(
+        folded.groups,
+        [
+            Sharing { orinv: dir.join(format!("{name}.orinv")), files: w[..3].to_vec() },
+            Sharing {
+                orinv: dir.join(format!("{name}-2.orinv")),
+                files: vec![w[3].clone(), w[5].clone()]
+            },
+        ]
+    );
+    assert!(
+        matches!(folded.squeeze, Squeeze::Auto(_)),
+        "text and table both: {:?}",
+        folded.squeeze
+    );
+    let units: Vec<String> =
+        folded.groups.iter().map(|group| std::fs::read_to_string(&group.orinv).unwrap()).collect();
+    assert!(units[0].starts_with("=== orimoji 3 text base64url index="), "{}", units[0]);
+    assert!(
+        units[1].starts_with("=== orimoji 3 table base64url ===\n=== unit ===\n"),
+        "{}",
+        units[1]
+    );
+    // Told where, the .orinv files go there.
     let units = dir.join("units");
     let elsewhere = Fold { orinv_dir: Some(units.clone()), ..how.clone() };
     let again = files::fold_files(&paths, &elsewhere, &Output::Suffix(".again".into())).unwrap();
-    assert_eq!(orinv_of(&again), Some(units.join(format!("{name}.orinv"))));
+    let orinvs: Vec<PathBuf> = again.groups.iter().map(|group| group.orinv.clone()).collect();
+    assert_eq!(
+        orinvs,
+        [units.join(format!("{name}.orinv")), units.join(format!("{name}-2.orinv"))]
+    );
     let table = std::fs::read_to_string(&folded.written[3]).unwrap();
-    assert!(table.starts_with("=== orimoji 2 table base64url"), "{table}");
+    assert!(
+        table.starts_with(&format!("=== orimoji 3 table base64url orinv={name}-2.orinv")),
+        "{table}"
+    );
     let drawing = std::fs::read_to_string(&folded.written[4]).unwrap();
     assert!(drawing.starts_with("=== orimoji 3 text base64url ===\n"), "{drawing}");
     for path in &paths {
@@ -257,6 +298,7 @@ fn auto_folds_together_the_text_files_that_share_and_the_rest_as_it_chose() {
     files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
     assert_eq!(std::fs::read_to_string(&paths[2]).unwrap(), chapter(3));
     assert_eq!(std::fs::read_to_string(&paths[3]).unwrap(), rows(0));
+    assert_eq!(std::fs::read_to_string(&paths[5]).unwrap(), rows(1000));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -368,7 +410,8 @@ fn an_orinv_other_files_need_is_kept_and_a_file_can_join_its_set() {
     let unit = std::fs::read_to_string(&orinv).unwrap();
     // A fifth joins them, keeping their unit: the .orinv is untouched.
     let fifth = write("e.txt", &chapter(5));
-    let joined = files::fold_files_like(&[&fifth], &orinv, &how, &Output::default()).unwrap();
+    let joined =
+        files::fold_files_using_data_of(&[&fifth], &orinv, &how, &Output::default()).unwrap();
     assert_eq!(orinv_of(&joined).as_ref(), Some(&orinv));
     assert_eq!(std::fs::read_to_string(&orinv).unwrap(), unit);
     std::fs::remove_file(&fifth).unwrap();
@@ -377,26 +420,124 @@ fn an_orinv_other_files_need_is_kept_and_a_file_can_join_its_set() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Files of any other squeeze fold each on its own, their index inside them: no index file, and
-/// every one unfolds alone.
+/// Halves of one table fold together by the table squeeze as chapters do by the text squeeze:
+/// into `.ori` files sharing the table's models, their unit, in one `.orinv`, which lists the
+/// values they share. A third half joins them keeping that unit, and every one unfolds.
 #[test]
-fn files_of_other_squeezes_keep_each_its_own_index_inside() {
+fn halves_of_a_table_share_its_models_in_an_orinv() {
     let dir = scratch("table");
-    let paths = [dir.join("a.tsv"), dir.join("b.tsv")];
-    std::fs::write(&paths[0], rows(0)).unwrap();
-    std::fs::write(&paths[1], rows(1000)).unwrap();
+    let paths = [put(&dir, "a.tsv", rows(0)), put(&dir, "b.tsv", rows(1000))];
     let how = Fold::new(Squeeze::Table(TableOptions::default()), Alphabet::Base64Url).indexed();
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
-    assert_eq!(orinv_of(&folded), None);
+    assert_eq!(sharing_of(&folded), folded.written, "both halves share");
+    let name = dir.file_name().unwrap().to_string_lossy();
+    let orinv = orinv_of(&folded).unwrap();
+    assert_eq!(orinv, dir.join(format!("{name}.orinv")));
+    let unit = std::fs::read_to_string(&orinv).unwrap();
+    assert!(unit.starts_with("=== orimoji 3 table base64url ===\n=== unit ===\n"), "{unit}");
     for written in &folded.written {
         let text = std::fs::read_to_string(written).unwrap();
-        assert!(text.starts_with("=== orimoji 2 table base64url index="), "{text}");
+        assert!(text.starts_with(&format!("=== orimoji 3 table base64url orinv={name}.orinv")));
     }
-    for path in &paths {
+    assert!(matches!(folded.squeeze, Squeeze::Table(_)));
+    let index = folded.indexing.index().expect("two studios are worth listing");
+    assert!(["Bethesda", "Valve"].iter().all(|studio| index.values().iter().any(|v| v == studio)));
+    // A third keeps their unit, and joins them.
+    let third = put(&dir, "c.tsv", rows(2000));
+    let joined =
+        files::fold_files_using_data_of(&[&third], &orinv, &how, &Output::default()).unwrap();
+    assert_eq!(orinv_of(&joined), Some(orinv.clone()));
+    assert_eq!(std::fs::read_to_string(&orinv).unwrap(), unit, "the .orinv is left as it was");
+    // Kept by the text squeeze, it is refused: it is a table's.
+    let text = Fold::new(Squeeze::Text, Alphabet::Base64Url);
+    let refused = files::fold_files_using_data_of(&[&third], &orinv, &text, &Output::default());
+    assert!(
+        matches!(
+            refused,
+            Err(FilesError::Fold { error: orimoji::FoldError::PreviousSqueeze(_), .. })
+        ),
+        "{refused:?}"
+    );
+    for path in paths.iter().chain([&third]) {
         std::fs::remove_file(path).unwrap();
     }
-    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    let written: Vec<PathBuf> = folded.written.iter().chain(&joined.written).cloned().collect();
+    files::unfold_files(&written, None, None, &Output::default()).unwrap();
     assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), rows(1000));
+    assert_eq!(std::fs::read_to_string(&third).unwrap(), rows(2000));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What an earlier fold decided, read for a fold with its data to agree with: its squeeze and
+/// alphabet, whether its data is a unit and the `.orinv` holding it, a table's separator and kept
+/// lines, and whether a folded file's tables are readable. A unit is written in its alphabet, and
+/// a fold with it into another is refused, writing nothing.
+#[test]
+fn what_an_earlier_fold_decided_is_read_and_its_unit_kept_in_another_alphabet_is_refused() {
+    let dir = scratch("earlier");
+    let how = Fold::new(Squeeze::Table(TableOptions::default()), Alphabet::Base64Url).indexed();
+    let halves = [put(&dir, "a.tsv", rows(0)), put(&dir, "b.tsv", rows(1000))];
+    let folded = files::fold_files(&halves, &how, &Output::default()).unwrap();
+    let orinv = orinv_of(&folded).unwrap();
+    // The .orinv, and an .ori naming it.
+    for path in [&orinv, &folded.written[0]] {
+        let earlier = files::earlier_fold(path).unwrap();
+        assert_eq!((earlier.squeeze.as_str(), earlier.alphabet), ("table", Alphabet::Base64Url));
+        assert!(earlier.unit && !earlier.readable, "{earlier:?}");
+        assert_eq!(earlier.orinv.as_ref(), Some(&orinv), "{}", path.display());
+        assert_eq!(earlier.table, Some(TableOptions::default()));
+    }
+    // A table split on commas, keeping no line as it is, whole in an .ori in hex.
+    let commas = TableOptions { separator: ',', keep: None };
+    let hex = Fold::new(Squeeze::Table(commas.clone()), Alphabet::Hex);
+    let csv = put(&dir, "c.csv", rows(2000).replace('\t', ","));
+    let whole = files::fold_files(&[&csv], &hex, &Output::default()).unwrap().written[0].clone();
+    let earlier = files::earlier_fold(&whole).unwrap();
+    assert_eq!((earlier.alphabet, &earlier.orinv), (Alphabet::Hex, &None));
+    assert_eq!(earlier.table, Some(commas));
+    assert!(earlier.unit && !earlier.readable, "{earlier:?}");
+    // A folded file, its tables readable; and one folded with them, deflated, as large tables are.
+    let cjk = Fold { readable: true, ..Fold::new(Squeeze::Text, Alphabet::Cjk).indexed() };
+    let listing = example("steam-games-excerpt.tsv");
+    let text = put(&dir, "d.tsv", &listing);
+    let readable =
+        files::fold_files(&[&text], &cjk, &Output::default()).unwrap().written[0].clone();
+    let earlier = files::earlier_fold(&readable).unwrap();
+    assert_eq!((earlier.squeeze.as_str(), earlier.alphabet), ("text", Alphabet::Cjk));
+    assert!(!earlier.unit && earlier.readable, "{earlier:?}");
+    assert_eq!((&earlier.orinv, &earlier.table), (&None, &None));
+    let previous = std::fs::read_to_string(&readable).unwrap();
+    let deflate = Fold { readable: false, ..cjk };
+    let deflated = orimoji::fold_using_data_of(&listing, &previous, None, &deflate).unwrap();
+    assert_eq!(deflated.lines().nth(1), Some("=== deflated tables ==="));
+    let earlier = files::earlier_fold(&put(&dir, "e.folded", deflated)).unwrap();
+    assert!(!earlier.unit && !earlier.readable, "{earlier:?}");
+    // Squeezed a line at a time, leaning on three lines above, or whole.
+    for (squeeze, whole, lean) in [
+        (Squeeze::Deflate { lean: Some(3) }, false, Some(3)),
+        (Squeeze::Deflate { lean: None }, true, None),
+        (Squeeze::None { whole: true }, true, None),
+        (Squeeze::None { whole: false }, false, None),
+    ] {
+        let folded = orimoji::fold(chapter(1).as_bytes(), &Fold::new(squeeze, Alphabet::Hex));
+        let earlier = files::earlier_fold(&put(&dir, "g.folded", folded.unwrap().text)).unwrap();
+        assert_eq!((earlier.whole, earlier.lean), (whole, lean), "{earlier:?}");
+    }
+    // A unit kept in another alphabet is refused, and nothing is written.
+    let third = put(&dir, "f.tsv", rows(3000));
+    let in_cjk = Fold { alphabet: Alphabet::Cjk, ..how };
+    let in_base64url = Fold { alphabet: Alphabet::Base64Url, ..hex };
+    for (earlier, how, its) in
+        [(&orinv, in_cjk, Alphabet::Base64Url), (&whole, in_base64url, Alphabet::Hex)]
+    {
+        let refused = files::fold_files_using_data_of(&[&third], earlier, &how, &Output::default());
+        let error = match refused {
+            Err(FilesError::Fold { error, .. }) => error,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(error, orimoji::FoldError::PreviousAlphabet(alphabet) if alphabet == its));
+        assert!(!dir.join("f.tsv.ori").exists(), "nothing was written");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -8,7 +8,8 @@ pub(crate) mod deflate;
 pub(crate) mod lengths;
 mod pack;
 mod plain;
-mod table;
+pub(crate) mod scan;
+pub(crate) mod table;
 pub(crate) mod text;
 mod zstd;
 
@@ -21,6 +22,7 @@ use crate::deadline::Deadline;
 use crate::error::{FoldError, UnfoldError};
 use crate::escape::{escape, unescape};
 use crate::index::Index;
+use crate::parallel;
 
 /// How data is made smaller before it is folded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +30,8 @@ pub enum Squeeze {
     /// The smallest line squeeze for the input: a table read with these options (where its lines
     /// are rows), text, pack, and deflate leaning on the line above are each tried, and the
     /// smallest fold is the one kept, its index counted. It takes as long as the four folds
-    /// together, but none is made twice. Keeping an earlier fold's tables (see
-    /// [`crate::fold_keeping`]), it is the squeeze that fold was made with.
+    /// together, but none is made twice. Folding with an earlier fold's data (see
+    /// [`crate::fold_using_data_of`]), it is the squeeze that fold was made with.
     Auto(TableOptions),
     /// None: the bytes as they are, a line at a time, or as one stream.
     None { whole: bool },
@@ -79,7 +81,7 @@ impl Squeeze {
         matches!(self, Squeeze::Pack | Squeeze::Text | Squeeze::Table(_))
     }
 
-    /// Whether it has tables a later fold can keep (see [`crate::fold_keeping`]), and so can
+    /// Whether it has tables a later fold can use (see [`crate::fold_using_data_of`]), and so can
     /// index (see [`crate::Fold::index`]): text and table, and auto, which may choose either.
     pub fn has_tables(&self) -> bool {
         matches!(self, Squeeze::Auto(_) | Squeeze::Text | Squeeze::Table(_))
@@ -148,6 +150,32 @@ pub(crate) enum Line {
     Bytes(Vec<u8>),
     /// A line kept as it is, already escaped.
     Kept(String),
+}
+
+impl Line {
+    /// About the bytes it holds: what lines are shared among threads by.
+    fn size(&self) -> usize {
+        match self {
+            Line::Empty => 0,
+            Line::Bits(bits) => bits.len() / 8,
+            Line::Bytes(bytes) => bytes.len(),
+            Line::Kept(text) => text.len(),
+        }
+    }
+
+    /// It folded into `alphabet`, after a newline, onto `out`.
+    fn fold_onto(&self, out: &mut String, alphabet: Alphabet) {
+        out.push('\n');
+        match self {
+            Line::Empty => {}
+            Line::Bits(bits) => out.push_str(&alphabet.fold_bits(bits)),
+            Line::Bytes(bytes) => out.push_str(&alphabet.fold_bytes(bytes)),
+            Line::Kept(text) => {
+                out.push(' ');
+                out.push_str(text);
+            }
+        }
+    }
 }
 
 /// A body before it is folded: a line for each line, or one stream folded in line-sized pieces.
@@ -279,23 +307,25 @@ pub(crate) fn render_within(
             }
         }
     };
-    // The body goes straight into the file, a line at a time.
+    // The body goes into the file a chunk of lines at a time, each line folded alone, so the
+    // chunks are folded on every core; a batch of them at a time, so that only a batch's folded
+    // lines wait to join the file.
     let mut out = container::head(&header, &tables);
     match &squeezed.body {
         Body::Lines(lines) => {
-            for (at, line) in lines.iter().enumerate() {
-                deadline.check_at(at)?;
-                out.push('\n');
-                match line {
-                    Line::Empty => {}
-                    Line::Bits(bits) => out.push_str(&alphabet.fold_bits(bits)),
-                    Line::Bytes(bytes) => out.push_str(&alphabet.fold_bytes(bytes)),
-                    Line::Kept(text) => {
-                        out.push(' ');
-                        out.push_str(text);
-                    }
+            let chunks = parallel::chunks_by(lines, |line| line.size() + 1);
+            let fold = |range: &std::ops::Range<usize>| {
+                let mut folded = String::new();
+                for (at, line) in lines[range.clone()].iter().enumerate() {
+                    deadline.check_at(at)?;
+                    line.fold_onto(&mut folded, alphabet);
                 }
-            }
+                Ok::<_, FoldError>(folded)
+            };
+            parallel::map_batched(&chunks, fold, |folded| {
+                out.push_str(&folded?);
+                Ok(())
+            })?;
         }
         Body::Stream(bytes) => {
             for piece in stream(bytes, alphabet, wrap) {
@@ -442,4 +472,59 @@ pub(crate) fn lines_of(
 
 pub(crate) fn corrupt(line: &FileLine<'_>, problem: &str) -> UnfoldError {
     UnfoldError::Corrupt { line: line.number, problem: problem.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::BitWriter;
+
+    /// A body of many chunks folds into the file on every core as it would a line at a time on
+    /// one, whatever its lines hold, and gives up past its deadline.
+    #[test]
+    fn a_body_of_many_chunks_folds_as_on_one_core() {
+        let lines: Vec<Line> = (0..40_000u64)
+            .map(|n| match n % 4 {
+                0 => Line::Empty,
+                1 => Line::Bytes(n.to_le_bytes().repeat(5)),
+                2 => {
+                    let mut writer = BitWriter::new();
+                    writer.write(n, 37);
+                    Line::Bits(writer.finish())
+                }
+                _ => Line::Kept(format!("kept {n}")),
+            })
+            .collect();
+        assert!(parallel::chunks_by(&lines, |line| line.size() + 1).len() > 2);
+        let squeezed = Squeezed {
+            options: Vec::new(),
+            tables: Tables::Lines(Vec::new()),
+            body: Body::Lines(lines),
+        };
+        let Body::Lines(lines) = &squeezed.body else { unreachable!() };
+        for alphabet in [Alphabet::Base64Url, Alphabet::Cjk] {
+            // One core's way: a line at a time, onto the file's head.
+            let header =
+                Header { version: 1, squeeze: "none".into(), alphabet, options: Vec::new() };
+            let mut one = container::head(&header, &[]);
+            for line in lines {
+                one.push('\n');
+                match line {
+                    Line::Empty => {}
+                    Line::Bits(bits) => one.push_str(&alphabet.fold_bits(bits)),
+                    Line::Bytes(bytes) => one.push_str(&alphabet.fold_bytes(bytes)),
+                    Line::Kept(text) => one.push_str(&format!(" {text}")),
+                }
+            }
+            one.push('\n');
+            assert!(
+                render("none", &squeezed, alphabet, 100, true, None, false) == one,
+                "{alphabet}"
+            );
+            let spent = Deadline::after(std::time::Duration::ZERO);
+            let given_up =
+                render_within("none", &squeezed, alphabet, 100, true, None, false, spent);
+            assert!(matches!(given_up, Err(FoldError::OutOfTime)));
+        }
+    }
 }

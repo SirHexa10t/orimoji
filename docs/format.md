@@ -6,9 +6,10 @@ holds it:
 - **1:** a folded file that needs nothing outside itself, or an index kept beside it, as every
   indexed fold once was;
 - **2:** a folded file that keeps its index inside it, in its tables (see [The index](#the-index));
-- **3:** the `.ori` and `.orinv` files the text squeeze writes, which keep a fold's unit with its
-  lines (see [.ori and .orinv](#ori-and-orinv)); a fold that keeps its index beside it, as the
-  first format did, writes the text squeeze's as a folded file of format 1.
+- **3:** the `.ori` and `.orinv` files the text and table squeezes write, which keep a fold's unit
+  with its lines (see [.ori and .orinv](#ori-and-orinv)); a fold that keeps its index beside it, as
+  the first format did, writes theirs as a folded file of format 1, and texts folded together that
+  share an index alone (`orimoji::fold_all`), as folded files of format 2.
 
 A file of a newer format than the reader's is refused by its number. Why it is built this way is
 in [theory.md](theory.md).
@@ -142,7 +143,8 @@ column	15	list	,	values	spell
 
 A `=== column <n> values ===` section lists `<code length>\t<entry>` lines: `<esc>`, then `<end>`
 for a list column, then the column's values in their order, each as its place in the index,
-`@<place>`. A `=== column <n> numbers ===`
+`@<place>` (in a table's unit, which has no index, each as itself, escaped). A
+`=== column <n> numbers ===`
 section is one line of 66 code lengths, separated by spaces: bit lengths 0 to 64, then the code for
 "not a number".
 
@@ -247,9 +249,10 @@ line, and no other line is empty.
 
 ## .ori and .orinv
 
-The text squeeze folds into parts, and keeps each fold's unit (its choices, its code table and its
-index) with its lines, in format 3. A file folded
-alone is one `.ori`, its unit inside it:
+The text and table squeezes keep each fold's unit with its lines, in format 3: the text squeeze's,
+a fold into parts (its choices, its code table and its index); the table squeeze's, its choices and
+its tables (see [The table squeeze's unit](#the-table-squeezes-unit)). A file folded alone is one
+`.ori`, its unit inside it:
 
 ```text
 === orimoji 3 text base64url index=2 ===
@@ -263,12 +266,12 @@ _8wTxNYlmw
 …
 ```
 
-1. **The header line:** the format, `text`, the alphabet, and `index=<values>` when the unit has an
-   index of that many values.
+1. **The header line:** the format, the squeeze (`text` or `table`), the alphabet, and
+   `index=<values>` when the unit has an index of that many values.
 2. **The unit:** `=== unit ===`, then the choices, the code table, and each of the index's values,
    escaped as in [Tables](#tables), a line each, as many as the header counts.
-3. **The body:** `=== body ===`, then the parts' lines, a line for each line of the text, as in
-   [Lines](#lines-1).
+3. **The body:** `=== body ===`, then a line for each line of the text: the parts' lines, as in
+   [Lines](#lines-1), or the table squeeze's, as a folded file's body lines (see [Body](#body)).
 
 Files folded together share one unit, learnt over all of them, kept once in an `.orinv`: the
 header line and the unit, and no body. Each file's `.ori` holds only its lines, and names the
@@ -289,10 +292,29 @@ been folded alone, an `.ori` holding its unit; only the files that share name an
 `orinv=` is the `.orinv`'s path from the `.ori`'s own folder, escaped as in [Tables](#tables), and a
 space as `\u{20}`, so that the path is one word. `unit=` is the unit's fingerprint, in 8 hex
 digits: FNV-1a, 32 bits, of the unit's text (its choices, its table and its escaped values, each
-followed by `\n`). An `.ori` is unfolded only with a unit of that fingerprint; with no unit, or
-another, it is refused. A writer replaces an `.orinv` only when no file it can find (in the
-`.orinv`'s folder and in the folders of the files it is writing) names it with the fingerprint of
-the unit it holds.
+followed by `\n`). An `.ori` is unfolded only with a unit of that fingerprint, held in an `.orinv`
+of its own squeeze; with no unit, or another, it is refused. A writer replaces an `.orinv` only
+when no file it can find (in the `.orinv`'s folder and in the folders of the files it is writing)
+names it with the fingerprint of the unit it holds.
+
+### The table squeeze's unit
+
+Two lines, and no index: the values its columns and its spelling list are written in its tables.
+
+- **The choices**, in bits: the unit's format in 4, `1` (a newer one is refused by its number);
+  whether its tables are deflated, in 1; and its fingerprint, in 32: FNV-1a over
+  `table <format> <deflated>\n`, `<deflated>` being `1` or `0`, then the table line as written.
+  Like the parts' choices, they must be exactly what folding their bits gives, and the table line
+  exactly what folding its bytes gives; a table line whose fingerprint isn't theirs is refused, and
+  so are deflated tables that inflate past 64 times their size and a mebibyte more, which no
+  table comes near.
+- **The table:** its tables' text, as a folded file's (see [table](#table)): the `=== table ===`
+  section, each column's sections, and `=== spell ===`, their lines joined by `\n`, every value
+  written as itself, escaped, never as a place. That text, raw-deflated where that is smaller, as
+  the choices say, is folded as bytes into one line of the alphabet (see [Alphabets](#alphabets)).
+
+Files folded together by the table squeeze share one model per column, learnt over all their rows,
+and one spelling.
 
 ## Alphabets
 
