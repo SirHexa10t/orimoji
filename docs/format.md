@@ -281,8 +281,10 @@ _8wTxNYlmw
 …
 ```
 
-Of files folded together, those that take less alone are written as if each had been folded
-alone, an `.ori` holding its unit; only the files that share name the `.orinv`.
+Files folded together fall in groups, each sharing a unit in an `.orinv` of its own, named after
+the folder of its first file; a name an earlier group took in the same place is numbered,
+`chapters-2.orinv` after `chapters.orinv`. Those that take less alone are written as if each had
+been folded alone, an `.ori` holding its unit; only the files that share name an `.orinv`.
 
 `orinv=` is the `.orinv`'s path from the `.ori`'s own folder, escaped as in [Tables](#tables), and a
 space as `\u{20}`, so that the path is one word. `unit=` is the unit's fingerprint, in 8 hex

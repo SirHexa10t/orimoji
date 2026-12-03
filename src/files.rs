@@ -9,13 +9,16 @@
 //! never written apart from it:
 //!
 //! - **The text squeeze** writes [`crate::ori`] files. One file folds alone into its `.ori`, its
-//!   unit inside it. More than one fold together where that takes less (see
-//!   [`parts::fold_grouped`]): those that share one unit, learnt over them, keep it in one
-//!   `.orinv`, beside the first of them and named after its folder (`chapters/chapters.orinv`), or
-//!   in [`Fold::orinv_dir`], and each holds its lines and names the `.orinv`; each of the rest is
+//!   unit inside it. More than one fold together where that takes less, in as many groups as have
+//!   enough in common (see [`parts::fold_grouped`]): the files of a group share one unit, learnt
+//!   over them, and keep it in one `.orinv`, beside the first of them and named after its folder
+//!   (`chapters/chapters.orinv`; a second group's there is `chapters-2.orinv`), or in
+//!   [`Fold::orinv_dir`], and each holds its lines and names its `.orinv`; each of the rest is
 //!   folded alone, as if given alone, its unit inside its `.ori`. An `.orinv` other files still
 //!   need is never replaced by one they can't unfold with.
-//! - **Every other squeeze** folds each file on its own, its index, when it keeps one, inside it.
+//! - **Every other squeeze** folds each file on its own, its index, when it keeps one, inside it;
+//!   [`Squeeze::Auto`] folds the text files among them as the text squeeze does, where that takes
+//!   less.
 //!
 //! ```no_run
 //! use orimoji::files::{self, Output};
@@ -23,8 +26,10 @@
 //!
 //! let how = Fold::new(Squeeze::Text, Alphabet::Base64Url).indexed();
 //! let folded = files::fold_files(&["a.txt", "b.txt"], &how, &Output::default())?;
-//! // a.txt.ori and b.txt.ori, and their unit in the folder's .orinv:
-//! println!("{:?} share {:?}", folded.written, folded.orinv);
+//! // a.txt.ori and b.txt.ori, and, if they share, their unit in the folder's .orinv:
+//! for group in &folded.groups {
+//!     println!("{:?} share {}", group.files, group.orinv.display());
+//! }
 //! files::unfold_files(&folded.written, None, None, &Output::default())?; // a.txt, b.txt again
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -55,22 +60,29 @@ pub enum Output {
     Suffix(String),
 }
 
-/// Files folded: where each was written, in their order; the `.orinv` those folded together
-/// share, if any were, and which they are; what became of the index; how it was decided; and the
+/// Files folded: where each was written, in their order; the groups of them folded together,
+/// each sharing a unit in an `.orinv`; what became of the index; how it was decided; and the
 /// squeeze.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoldedFiles {
     pub written: Vec<PathBuf>,
-    /// Where the unit of files folded together is, for the text squeeze; `None` when each was
-    /// folded on its own, its unit or index inside it.
-    pub orinv: Option<PathBuf>,
-    /// Those of `written` that unfold with the `.orinv`, in their order; the rest hold their own.
-    pub sharing: Vec<PathBuf>,
-    /// For files folded together, their unit's; for files each on its own, the first one's.
+    /// Each group of files folded together, in the order of their first files: none when each
+    /// was folded on its own, its unit or index inside it. A file in no group holds its own.
+    pub groups: Vec<Sharing>,
+    /// For files folded together, the first group's unit's; for files each on its own, the first
+    /// one's.
     pub indexing: Indexing,
     pub judged: Judged,
     /// The squeeze asked for, or the one [`Squeeze::Auto`] chose, when it chose one for them all.
     pub squeeze: Squeeze,
+}
+
+/// Files folded together, sharing one unit: the `.orinv` that holds it, and those of the files
+/// written that unfold with it, in their order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sharing {
+    pub orinv: PathBuf,
+    pub files: Vec<PathBuf>,
 }
 
 /// Why files couldn't be folded or unfolded.
@@ -233,18 +245,18 @@ fn fold_ori(
         true => Judged::Weighed,
         false => Judged::Estimated,
     };
-    // Each file, alone or sharing; the unit they share, if any do; and the .orinv kept, if the
-    // unit is one kept in an .orinv, which is then left as it is.
-    let (members, shared, kept_orinv) = match kept {
+    // Each file, alone or sharing; the unit each group shares; and the .orinv kept, if the unit is
+    // one kept in an .orinv, which is then left as it is.
+    let (members, units, kept_orinv) = match kept {
         None if texts.len() == 1 => {
             let folded = parts::fold(&texts[0], alphabet, how.index);
-            (vec![Member::Alone(folded)], None, None)
+            (vec![Member::Alone(folded)], Vec::new(), None)
         }
         None => {
             // Weighed as if the first of them shares, and so names the .orinv.
             let overheads = ori::overheads(alphabet, &orinv_name(&written[0]));
             let grouped = parts::fold_grouped(&texts, alphabet, how.index, overheads);
-            (grouped.texts, grouped.shared, None)
+            (grouped.texts, grouped.units, None)
         }
         Some(Kept { unit, orinv, .. }) => {
             let mut lines = Vec::with_capacity(texts.len());
@@ -255,48 +267,116 @@ fn fold_ori(
             match (orinv, texts.len()) {
                 (None, 1) => {
                     let parts = parts::Parts { lines: lines.remove(0), unit };
-                    (vec![Member::Alone(parts)], None, None)
+                    (vec![Member::Alone(parts)], Vec::new(), None)
                 }
-                (orinv, _) => (lines.into_iter().map(Member::Sharing).collect(), Some(unit), orinv),
+                (orinv, _) => {
+                    let members =
+                        lines.into_iter().map(|lines| Member::Sharing { group: 0, lines });
+                    (members.collect(), vec![unit], orinv)
+                }
             }
         }
     };
-    // The .orinv: the one kept, or beside the first file that shares it.
-    let first_sharing = written
-        .iter()
-        .zip(&members)
-        .find(|(_, member)| matches!(member, Member::Sharing(_)))
-        .map(|(target, _)| target);
-    let orinv = match (&kept_orinv, first_sharing) {
-        (Some(kept), _) => Some(kept.clone()),
-        (None, Some(first)) => Some(orinv_path(first, how.orinv_dir.as_deref())?),
-        (None, None) => None,
-    };
-    let mut sharing = Vec::new();
-    let mut files = Vec::with_capacity(members.len());
-    for (target, member) in written.iter().zip(&members) {
-        files.push(match (member, &shared, &orinv) {
-            (Member::Sharing(lines), Some(unit), Some(orinv)) => {
-                sharing.push(target.clone());
-                ori::apart(lines, &relative(folder_of(target), orinv), unit, alphabet)
-            }
-            (Member::Alone(parts), _, _) => ori::whole(&parts.lines, &parts.unit, alphabet),
-            _ => unreachable!("lines that share a unit have it, and an .orinv to keep it in"),
-        });
-    }
-    let files: Vec<(PathBuf, String)> = written.iter().cloned().zip(files).collect();
-    let new_unit = match (&orinv, &shared, &kept_orinv) {
-        (Some(orinv), Some(unit), None) => Some((orinv.as_path(), unit)),
-        _ => None,
-    };
-    write_files(&files, new_unit, alphabet)?;
-    // The shared unit's index, or, when none is shared, the first file's.
-    let unit = shared.as_ref().or(match members.first() {
+    // The first group's unit's index, or, when none is shared, the first file's.
+    let unit = units.first().or(match members.first() {
         Some(Member::Alone(parts)) => Some(&parts.unit),
         _ => None,
     });
     let indexing = unit.map_or(Indexing::Off, |unit| unit_indexing(how.index, unit));
-    Ok(FoldedFiles { written, orinv, sharing, indexing, judged, squeeze: Squeeze::Text })
+    let placed = members
+        .into_iter()
+        .map(|member| match member {
+            Member::Sharing { group, lines } => Placed::Shares { group, lines },
+            Member::Alone(parts) => Placed::Whole(ori::whole(&parts.lines, &parts.unit, alphabet)),
+        })
+        .collect();
+    let groups = place(&written, placed, &units, kept_orinv, how.orinv_dir.as_deref(), alphabet)?;
+    Ok(FoldedFiles { written, groups, indexing, judged, squeeze: Squeeze::Text })
+}
+
+/// A file folded, to write: its lines, which unfold with the unit of a group, or its whole text.
+enum Placed {
+    Shares { group: usize, lines: Vec<String> },
+    Whole(String),
+}
+
+/// Writes each file folded to its place in `written`: those of a group as `.ori` files naming the
+/// `.orinv` that holds its unit, of `units`, and the rest whole. The `.orinv` of each group goes
+/// beside its first file, or in `dir`, named after that file's folder, unless `kept`, an `.orinv`
+/// kept as it is, holds the only one. Each `.orinv` is written first, unless it holds its unit
+/// already; another unit there is replaced only if no file but these unfolds with it.
+fn place(
+    written: &[PathBuf],
+    placed: Vec<Placed>,
+    units: &[Unit],
+    kept: Option<PathBuf>,
+    dir: Option<&Path>,
+    alphabet: crate::Alphabet,
+) -> Result<Vec<Sharing>, FilesError> {
+    let firsts: Vec<&Path> = (0..units.len())
+        .map(|wanted| {
+            let first = written.iter().zip(&placed).find(
+                |(_, placed)| matches!(placed, Placed::Shares { group, .. } if *group == wanted),
+            );
+            first.map(|(target, _)| target.as_path()).expect("a group has files")
+        })
+        .collect();
+    let orinvs = match &kept {
+        Some(kept) => vec![kept.clone()],
+        None => orinv_paths(&firsts, dir)?,
+    };
+    let mut groups: Vec<Sharing> =
+        orinvs.iter().map(|orinv| Sharing { orinv: orinv.clone(), files: Vec::new() }).collect();
+    let files: Vec<(PathBuf, String)> = written
+        .iter()
+        .zip(placed)
+        .map(|(target, placed)| match placed {
+            Placed::Shares { group, lines } => {
+                groups[group].files.push(target.clone());
+                let orinv = relative(folder_of(target), &orinvs[group]);
+                (target.clone(), ori::apart(&lines, &orinv, &units[group], alphabet))
+            }
+            Placed::Whole(text) => (target.clone(), text),
+        })
+        .collect();
+    if kept.is_none() {
+        for (orinv, unit) in orinvs.iter().zip(units) {
+            let unit_file = ori::unit_file(unit, alphabet);
+            if !already_there(orinv, &unit_file, written)? {
+                write(orinv, unit_file.as_bytes())?;
+            }
+        }
+    }
+    for (target, text) in &files {
+        write(target, text.as_bytes())?;
+    }
+    Ok(groups)
+}
+
+/// Where the `.orinv` of each group goes, the first file of each folded to `firsts[i]`: as
+/// [`orinv_path`] says, and a name an earlier group took in the same place numbered,
+/// `chapters-2.orinv` after `chapters.orinv`.
+fn orinv_paths(firsts: &[&Path], dir: Option<&Path>) -> Result<Vec<PathBuf>, FilesError> {
+    let mut taken: Vec<PathBuf> = Vec::new();
+    let mut paths = Vec::with_capacity(firsts.len());
+    for first in firsts {
+        let path = orinv_path(first, dir)?;
+        let folder = folder_of(&path).to_path_buf();
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        let name = name.unwrap_or_default();
+        let stem = name.strip_suffix(ori::UNIT_SUFFIX).unwrap_or(&name).to_string();
+        // The same place, however its folder is spelt.
+        let place = canonical(&folder).unwrap_or_else(|| folder.clone());
+        let mut number = 1;
+        let mut chosen = path;
+        while taken.contains(&place.join(chosen.file_name().unwrap_or_default())) {
+            number += 1;
+            chosen = folder.join(format!("{stem}-{number}{}", ori::UNIT_SUFFIX));
+        }
+        taken.push(place.join(chosen.file_name().unwrap_or_default()));
+        paths.push(chosen);
+    }
+    Ok(paths)
 }
 
 /// Whether the `.orinv` at `path` holds `unit_file` already, and so needn't be written. Another
@@ -429,6 +509,7 @@ fn fold_each_alone(
     let mut inputs: Vec<Option<String>> = Vec::with_capacity(paths.len());
     let mut texts = Vec::with_capacity(paths.len());
     let mut first: Option<(Indexing, Judged)> = None;
+    let mut first_squeeze: Option<Squeeze> = None;
     for path in paths {
         let input = read(path)?;
         // Buffered on the disk the folds go to, which a system's temporary folder may not be.
@@ -447,87 +528,83 @@ fn fold_each_alone(
             }
         };
         first.get_or_insert((indexing, judged));
+        first_squeeze.get_or_insert_with(|| squeeze.clone());
         texts.push((text, squeeze));
         inputs.push(may_group.then(|| String::from_utf8(input).ok()).flatten());
     }
-    let group = match may_group {
-        true => grouped(paths, &inputs, &texts, how, output)?,
-        false => None,
+    let groups = match may_group {
+        true => grouped(&inputs, &texts, paths, how, output),
+        false => Vec::new(),
     };
-    let (mut files, mut sharing, mut squeezes) = (Vec::new(), Vec::new(), BTreeSet::new());
-    for (at, (path, (text, squeeze))) in paths.iter().zip(&texts).enumerate() {
-        match &group {
-            Some(group) if group.sharing.contains(&at) => {
-                let target = folded_name(path, output, ori::SUFFIX);
-                let place = group.sharing.iter().position(|&shared| shared == at);
-                let lines = &group.together.lines[place.expect("a sharing file")];
-                let orinv = relative(folder_of(&target), &group.orinv);
-                let text = ori::apart(lines, &orinv, &group.together.unit, how.alphabet);
-                sharing.push(target.clone());
+    // Each file's group, by its place, if it is in one.
+    let mut group_of = vec![None; paths.len()];
+    for (group, (sharing, _)) in groups.iter().enumerate() {
+        for (place, &at) in sharing.iter().enumerate() {
+            group_of[at] = Some((group, place));
+        }
+    }
+    let mut lines: Vec<Vec<Vec<String>>> =
+        groups.iter().map(|(_, together)| together.lines.clone()).collect();
+    let (mut written, mut placed, mut squeezes) = (Vec::new(), Vec::new(), BTreeSet::new());
+    for ((path, (text, squeeze)), group) in paths.iter().zip(texts).zip(group_of) {
+        match group {
+            Some((group, place)) => {
+                written.push(folded_name(path, output, ori::SUFFIX));
+                let lines = std::mem::take(&mut lines[group][place]);
+                placed.push(Placed::Shares { group, lines });
                 squeezes.insert(Squeeze::Text.name());
-                files.push((target, text));
             }
-            _ => {
-                let suffix = if ori::is_ori(text) { ori::SUFFIX } else { SUFFIX };
+            None => {
+                let suffix = if ori::is_ori(&text) { ori::SUFFIX } else { SUFFIX };
+                written.push(folded_name(path, output, suffix));
                 squeezes.insert(squeeze.name());
-                files.push((folded_name(path, output, suffix), text.clone()));
+                placed.push(Placed::Whole(text));
             }
         }
     }
-    let unit = group.as_ref().map(|group| (group.orinv.as_path(), &group.together.unit));
-    write_files(&files, unit, how.alphabet)?;
-    let squeeze = match (squeezes.len(), texts.first()) {
-        (1, Some((_, squeeze))) if group.is_none() => squeeze.clone(),
-        (1, Some(_)) => Squeeze::Text,
-        _ => how.squeeze.clone(),
-    };
-    let (indexing, judged) = match &group {
-        Some(group) => (unit_indexing(how.index, &group.together.unit), Judged::Weighed),
+    let units: Vec<Unit> = groups.into_iter().map(|(_, together)| together.unit).collect();
+    let (indexing, judged) = match units.first() {
+        Some(unit) => (unit_indexing(how.index, unit), Judged::Weighed),
         None => first.unwrap_or((Indexing::Off, Judged::Estimated)),
     };
-    let written = files.into_iter().map(|(target, _)| target).collect();
-    let orinv = group.map(|group| group.orinv);
-    Ok(FoldedFiles { written, orinv, sharing, indexing, judged, squeeze })
+    let squeeze = match (squeezes.len(), units.is_empty()) {
+        (1, false) => Squeeze::Text,
+        (1, true) => first_squeeze.unwrap_or_else(|| how.squeeze.clone()),
+        _ => how.squeeze.clone(),
+    };
+    let dir = how.orinv_dir.as_deref();
+    let groups = place(&written, placed, &units, None, dir, how.alphabet)?;
+    Ok(FoldedFiles { written, groups, indexing, judged, squeeze })
 }
 
-/// Files folded together under auto: the ones that share, by their place among all, their fold
-/// together, and where their `.orinv` goes.
-struct Group {
-    sharing: Vec<usize>,
-    together: parts::Together,
-    orinv: PathBuf,
-}
-
-/// Which of the files at `paths`, folded alone by auto into `texts`, take less sharing one unit, as
-/// the text squeeze's: those of them that are text, their `inputs`, weighed against what auto made
-/// of each alone.
+/// The groups of the files at `paths`, folded alone by auto into `texts`, that take less sharing a
+/// unit, as the text squeeze's: of those of them that are text, their `inputs`, weighed against
+/// what auto made of each alone. Each by the files' places, with their fold together.
 fn grouped(
-    paths: &[PathBuf],
     inputs: &[Option<String>],
     texts: &[(String, Squeeze)],
+    paths: &[PathBuf],
     how: &Fold,
     output: &Output,
-) -> Result<Option<Group>, FilesError> {
+) -> Vec<(Vec<usize>, parts::Together)> {
     let candidates: Vec<(usize, &str)> = inputs
         .iter()
         .enumerate()
         .filter_map(|(at, input)| input.as_deref().map(|text| (at, text)))
         .collect();
     if candidates.len() < 2 {
-        return Ok(None);
+        return Vec::new();
     }
     let first = folded_name(&paths[candidates[0].0], output, ori::SUFFIX);
     let overheads = ori::overheads(how.alphabet, &orinv_name(&first));
     let alone: Vec<usize> = candidates.iter().map(|&(at, _)| texts[at].0.len()).collect();
     let refs: Vec<&str> = candidates.iter().map(|&(_, text)| text).collect();
-    let Some((sharing, together)) = parts::group(&refs, how.alphabet, how.index, overheads, &alone)
-    else {
-        return Ok(None);
-    };
-    let sharing: Vec<usize> = sharing.into_iter().map(|at| candidates[at].0).collect();
-    let first = folded_name(&paths[sharing[0]], output, ori::SUFFIX);
-    let orinv = orinv_path(&first, how.orinv_dir.as_deref())?;
-    Ok(Some(Group { sharing, together, orinv }))
+    parts::groups(&refs, how.alphabet, how.index, overheads, &alone)
+        .into_iter()
+        .map(|(sharing, together)| {
+            (sharing.into_iter().map(|at| candidates[at].0).collect(), together)
+        })
+        .collect()
 }
 
 /// What became of the index of files sharing `unit`.
@@ -537,27 +614,6 @@ fn unit_indexing(index: bool, unit: &Unit) -> Indexing {
         (true, None) => Indexing::Unneeded,
         (false, None) => Indexing::Off,
     }
-}
-
-/// Writes each of `files` where it goes, and first, when `unit` gives one, the `.orinv` holding
-/// the unit they share, unless it holds it already; another unit there is replaced only if no
-/// file but these unfolds with it.
-fn write_files(
-    files: &[(PathBuf, String)],
-    unit: Option<(&Path, &Unit)>,
-    alphabet: crate::Alphabet,
-) -> Result<(), FilesError> {
-    if let Some((orinv, unit)) = unit {
-        let unit_file = ori::unit_file(unit, alphabet);
-        let writing: Vec<PathBuf> = files.iter().map(|(target, _)| target.clone()).collect();
-        if !already_there(orinv, &unit_file, &writing)? {
-            write(orinv, unit_file.as_bytes())?;
-        }
-    }
-    for (target, text) in files {
-        write(target, text.as_bytes())?;
-    }
-    Ok(())
 }
 
 /// One stream folded, as the command line folds standard input, or a single file to `--output`:

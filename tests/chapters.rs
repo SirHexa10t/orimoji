@@ -109,11 +109,14 @@ fn a_drawing_among_the_chapters_folds_alone_and_the_chapters_share() {
     let alphabet = Alphabet::Base64Url;
     let none = parts::Overheads::default();
     let grouped = parts::fold_grouped(&texts, alphabet, true, none);
-    let shares: Vec<bool> =
-        grouped.texts.iter().map(|member| matches!(member, parts::Member::Sharing(_))).collect();
+    let shares: Vec<bool> = grouped
+        .texts
+        .iter()
+        .map(|member| matches!(member, parts::Member::Sharing { .. }))
+        .collect();
     assert_eq!(shares, [vec![true; 50], vec![false]].concat());
     let without = parts::fold_together(&texts[..50], alphabet, true);
-    assert_eq!(grouped.shared.as_ref(), Some(&without.unit), "the chapters' own unit");
+    assert_eq!(grouped.units, [without.unit], "the chapters' own unit");
     let together = parts::fold_together(&texts, alphabet, true).size();
     let alone: usize = texts.iter().map(|text| parts::fold(text, alphabet, true).size()).sum();
     let size = grouped.size(none);

@@ -80,31 +80,42 @@ memory together. The file goes beside the output, or into `TMPDIR` for standard 
 ### Files folded together
 
 Text files given together (`-s text`, or `auto` where it chooses the text squeeze) fold together
-where that takes less. Those that share one unit, learnt over them (the choices the fold made, the
-code table their lines are spelled in, and the index), keep it once, in an `.orinv`; each one's
-`.ori` holds its lines, and names the `.orinv` by a path from its own folder and the fingerprint of
-the unit it holds, so it is never unfolded with another. The `.orinv` goes beside the first file
-that shares it, named after its folder (`chapters/chapters.orinv`), or into `--orinv-dir`. Each
-`.ori` then unfolds alone, with the `.orinv` where it names it, or one given with `--orinv FILE`.
+where that takes less, in as many groups as have enough in common. The files of a group share one
+unit, learnt over them (the choices the fold made, the code table their lines are spelled in, and
+the index), kept once, in an `.orinv`; each one's `.ori` holds its lines, and names its `.orinv` by
+a path from its own folder and the fingerprint of the unit it holds, so it is never unfolded with
+another. A group's `.orinv` goes beside its first file, named after that file's folder
+(`chapters/chapters.orinv`; a second group's there is `chapters-2.orinv`), or into `--orinv-dir`.
+Each `.ori` then unfolds alone, with the `.orinv` where it names it, or one given with
+`--orinv FILE`.
 
-A file unlike the rest folds alone instead, as if it had been given alone, its unit inside its
+A file unlike every group folds alone instead, as if it had been given alone, its unit inside its
 `.ori`: sharing a code, its lines would be spelled in one that suits them worse, and its symbols
-would crowd everyone else's, for less than the unit it would save. Which files those are is
-estimated first, each weighed against the others (the set's counts less its own), and those that
-would save by leaving try it, the rest folded together again. Then the folds decide: what is
-written is whichever takes least of every file alone, all of them together, and each set tried.
-The fold says how many share. One file folds alone; to fold files each alone, fold each on its
-own.
+would crowd everyone else's, for less than the unit it would save.
+
+The groups are found as a graph first, nothing folded. Each file is a node holding its keys: the
+characters its table would spell, those it is made of, and the words its index would list. Every
+key has one number for all the files, so a file's keys are sets of bits, and what two files share
+is their sets ANDed; two files are joined where they share at least a quarter of all the keys the
+two have. A group is a connected component, its files joined one to another, not each to all.
+Then the folds decide. Each group is folded together, and each of its files alone; a file that
+would save by leaving (weighed against the others, the group's counts less its own) leaves, and
+the rest are folded together again, while that takes less. The files a group turns away are
+grouped again among themselves, by the edges they keep: a file is offered every group it is
+joined to, but one that weighed it and turned it away. What is written takes no more than every
+file alone, and the fold says how many share, and where. One file folds alone; to fold files each
+alone, fold each on its own.
 
 | Files given together | All together | Each alone | As folded |
 |---|--:|--:|--:|
-| Genesis's 50 chapters | 124,055 | 152,442 | 124,055, all sharing |
+| Genesis's 50 chapters | 124,055 | 152,442 | 124,055, one group |
 | Three of the example drawings | 6,158 | 5,449 | 5,449, each alone |
-| Eight chapters and two drawings | 24,687 | 24,511 | 22,438, the chapters sharing |
+| Two chapters, Kirino and Miku | 7,632 | 6,987 | 6,825, the chapters a group |
+| Four chapters, the listing cut in halves, and Kirino | 65,719 | 64,883 | 62,937, two groups |
 
-Bytes, the `.orinv` included. Weighing takes two to three times what folding them together does:
-69 ms for Genesis, against 30. `cargo run --release --example folded_together -- FILE…` shows the
-three on any files.
+Bytes, the `.orinv` files included. Grouping takes two to three times what folding them all
+together does: 84 ms for Genesis, against 32.
+`cargo run --release --example folded_together -- FILE…` shows the three on any files.
 
 An `.orinv` other files still unfold with is never replaced by another unit: such a fold is refused,
 and names those files. A file joins them by folding `--like` their `.orinv` (or one of their `.ori`
@@ -129,7 +140,7 @@ Files of the other squeezes fold each on its own, its index inside it.
 
 | Option | Does |
 |---|---|
-| `-s`, `--squeeze` | `auto` (the default: folds with `table`, `text` (into an `.ori`), `pack` and line-by-line `deflate`, and keeps the smallest; text files given together fold together where that takes less), `none`, `pack`, `text`, `table`, `deflate` or `zstd` |
+| `-s`, `--squeeze` | `auto` (the default: folds with `table`, `text` (into an `.ori`), `pack` and line-by-line `deflate`, and keeps the smallest; text files given together fold together in groups where that takes less), `none`, `pack`, `text`, `table`, `deflate` or `zstd` |
 | `-a`, `--alphabet` | any of the alphabets; `base64url` by default |
 | `--index` | lets `table` and `text` index, where a list pays for itself; the index is kept with the code |
 | `--measure-up-to TIME` | with `--index`: measures, rather than estimates, whether the index pays, for TIME at most (`30ms`, `5s`, `15m`, `1h`, `2d`); the text squeeze always weighs both |
@@ -137,7 +148,7 @@ Files of the other squeezes fold each on its own, its index inside it.
 | `--suffix S` | the suffix of the files written beside them (`.ori` for `text`, `.folded` for the others): a fold adds it, an unfold takes it off |
 | `-o`, `--output FILE` | writes there instead, for standard input or a single file (`-` for standard output) |
 | `--like FOLDED` | keeps the tables and index of an earlier fold; for `text`, the unit of an `.ori` or an `.orinv`, joining the files that share it |
-| `--orinv-dir DIR` | puts the `.orinv` of text files folded together in DIR |
+| `--orinv-dir DIR` | puts the `.orinv` of each group of text files folded together in DIR |
 | `--whole` | squeezes the whole file as one stream (`none`, `deflate`) |
 | `--lean N` | leans each line of a line-by-line `deflate` on the N lines above (1) |
 | `--separator C`, `--keep PREFIX` | split `table` cells on C (`tab`), and keep lines starting with PREFIX as they are (`#`) |
@@ -199,9 +210,9 @@ values back, not a file: a line for each line of the text, and their unit, which
 together: the choices the fold made and the code the lines are spelled in, each one line of the
 alphabet, and the index when one paid. The program keeps them where it suits, under no header of
 orimoji's, and gives them back to unfold; arterminal keeps a drawing's characters so.
-`parts::fold_together` folds several texts into one unit, `parts::fold_grouped` only those that
-take less so, each of the rest alone, and `Unit::to_text` and `Unit::from_text` keep a unit as
-text.
+`parts::fold_together` folds several texts into one unit, `parts::fold_grouped` into a unit for
+each group of them that has enough in common, each of the rest alone, and `Unit::to_text` and
+`Unit::from_text` keep a unit as text.
 
 ```rust
 use orimoji::{Alphabet, parts};
@@ -226,7 +237,7 @@ more before making it. The format is in [docs/format.md](docs/format.md#parts).
 cargo run --example alphabets                  # one sentence in every alphabet
 cargo run --example drawing                    # a terminal drawing, and a repainted row
 cargo run --release --example steam_listing    # a game catalogue as a table, and a new sweep
-cargo run --release --example folded_together # Genesis and two drawings: together, alone, grouped
+cargo run --release --example folded_together # Genesis, a listing, drawings: together, alone, grouped
 cargo run --example fixed_words                # weekdays, months and records as numbers
 ```
 

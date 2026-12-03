@@ -12,15 +12,14 @@ numbers behind them are in [observations.md](observations.md).
   [format.md](format.md#ori-and-orinv)). The other squeezes keep their index inside each folded file
   (format 2), and fold files each on its own, each with tables of its own. The table squeeze's
   column models, learnt over files folded together and kept once, would be its unit.
-- **Several groups.** Files given together share one unit, and each that takes less alone folds
-  alone (see [observations.md](observations.md#files-folded-together)). Files unlike the rest but
-  like each other, two books or several drawings in one style, each fold alone so, where they could
-  share a second unit: a second `.orinv`. The set would be split into groups, each weighed as the
-  one group is now.
-- **Grouping in less time.** Grouping folds every file alone as well as all of them together, and
-  together again for each set it tries: two to three times what folding them together takes. The
-  estimate needs only each file's counts, and the code learnt over the set; a fold alone is needed
-  only for the files the estimate says might leave.
+- **Grouping in less time.** Grouping folds every file alone as well as each group together, and
+  together again for each set it tries: two to three times what folding them all together takes.
+  The graph and the estimate need only each file's counts; a fold alone is needed only for the
+  files of a group the estimate says might leave it, and for those in none.
+- **Splitting a component by its edges.** A component holding two kinds is split only by turning
+  one away, file by file, as the folds find each takes less alone. Two kinds of about one size,
+  each of which pays to share, could be kept as one group where two would take less. Cutting the
+  weakest links first, while that leaves groups that pay, would find the kinds by the graph alone.
 - **The first format's way.** `Fold::index_inside` off, and `orimoji::fold_all` given several
   inputs, still fold as the first two formats did: the text squeeze into a folded file, and an
   index shared by texts that each have a code of their own, kept beside them or inside each.

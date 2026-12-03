@@ -44,6 +44,7 @@ use crate::alphabet::Alphabet;
 use crate::bits::{BitReader, BitWriter, Bits};
 use crate::error::{FoldError, UnfoldError};
 use crate::escape::{escape, unescape};
+use crate::graph::Graph;
 use crate::index::Index;
 use crate::sharing;
 use crate::squeeze::lengths::LengthsCode;
@@ -200,20 +201,20 @@ pub struct Overheads {
     pub shared_unit: usize,
 }
 
-/// Texts folded where each takes least: the unit the texts that fold together share, if any do,
-/// and each text, in their order.
+/// Texts folded where each takes least: the unit each group of texts folded together shares, in
+/// the order of their first texts, and each text, in their order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grouped {
-    /// The unit the texts folded together share: `None` when each folds alone.
-    pub shared: Option<Unit>,
+    /// The unit of each group: none when every text folds alone.
+    pub units: Vec<Unit>,
     pub texts: Vec<Member>,
 }
 
 /// A text of a [`Grouped`] fold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Member {
-    /// Its lines, which unfold with the shared unit.
-    Sharing(Vec<String>),
+    /// Its lines, which unfold with the unit of its group, by its place in [`Grouped::units`].
+    Sharing { group: usize, lines: Vec<String> },
     /// Folded alone, as [`fold`] folds it: its lines and a unit of its own.
     Alone(Parts),
 }
@@ -222,34 +223,40 @@ impl Grouped {
     /// The bytes they take kept as text, each line with a newline and each unit's text once, and
     /// what `overheads` says keeping them costs besides.
     pub fn size(&self, overheads: Overheads) -> usize {
-        let shared = self.shared.as_ref().map_or(0, |unit| unit.size() + overheads.shared_unit);
+        let units: usize = self.units.iter().map(|unit| unit.size() + overheads.shared_unit).sum();
         let texts: usize = self
             .texts
             .iter()
             .map(|member| match member {
-                Member::Sharing(lines) => lines_size(lines) + overheads.sharing,
+                Member::Sharing { lines, .. } => lines_size(lines) + overheads.sharing,
                 Member::Alone(parts) => parts.size() + overheads.alone,
             })
             .sum();
-        shared + texts
+        units + texts
     }
 }
 
-/// How many sets a grouped fold folds together at most, each a smaller one than the last.
+/// How many sets a group's weighing folds together at most, each a smaller one than the last.
 const MOST_SETS: usize = 4;
 
-/// `inputs` folded where each takes least: those that take less sharing one unit fold together,
-/// learnt over them, and each of the rest alone, with a unit of its own, as [`fold`] folds it.
-/// Texts unlike the rest pay for sharing a code: their own lines are spelled in a code that suits
-/// them worse, and their symbols crowd everyone else's; they save the part of their unit the rest
-/// would keep anyway.
+/// `inputs` folded where each takes least: those with enough in common fold together, in as many
+/// groups as there are such, each with one unit learnt over its texts, and each of the rest alone,
+/// with a unit of its own, as [`fold`] folds it. Texts unlike the rest of a group pay for sharing
+/// its code: their own lines are spelled in a code that suits them worse, and their symbols crowd
+/// everyone else's; they save the part of their unit the rest would keep anyway.
 ///
-/// Every text is folded alone, and all of them together. What each would save the whole by
-/// leaving the set is estimated (the set's counts less its own are the rest's, so it is weighed
-/// against the others, not against a set it is part of); those that would save leave it, and the
-/// set left is folded together again, round by round, while that takes less. The fold kept is
-/// whichever takes least of all of them alone and every set tried, by their sizes as folded, and
-/// as `overheads` says keeping each costs: no estimate decides it.
+/// Which texts to group is proposed by a graph first, nothing folded: each text a node holding its
+/// keys, the characters its table would spell and the words its index would list, as sets of bits;
+/// two texts joined where their sets, ANDed, hold at least a quarter of all the keys the two have;
+/// and a group a connected component, its texts joined one to another, not each to all. Then each
+/// group is weighed by folding: every text is folded alone, and the group together; what each of
+/// its texts would save by leaving is estimated (the group's counts less its own are the rest's,
+/// so it is weighed against the others, not against a group it is part of), those that would save
+/// leave, and the rest are folded together again, while that takes less. A group is kept as
+/// whichever takes least of its texts alone and every set tried, by their sizes as folded, and as
+/// `overheads` says keeping each costs: no estimate decides it. The texts a group turns away are
+/// grouped again among themselves, by the edges they keep: a text is offered every group it is
+/// joined to, but one that weighed it and turned it away.
 pub fn fold_grouped<S: AsRef<str>>(
     inputs: &[S],
     alphabet: Alphabet,
@@ -260,18 +267,60 @@ pub fn fold_grouped<S: AsRef<str>>(
     let alone: Vec<Parts> = texts.iter().map(|text| fold(text, alphabet, index)).collect();
     let sizes: Vec<usize> = alone.iter().map(|parts| parts.size() + overheads.alone).collect();
     let mut members: Vec<Member> = alone.into_iter().map(Member::Alone).collect();
-    let shared = group(&texts, alphabet, index, overheads, &sizes).map(|(sharing, together)| {
+    let mut units = Vec::new();
+    for (group, (sharing, together)) in
+        groups(&texts, alphabet, index, overheads, &sizes).into_iter().enumerate()
+    {
         for (at, lines) in sharing.into_iter().zip(together.lines) {
-            members[at] = Member::Sharing(lines);
+            members[at] = Member::Sharing { group, lines };
         }
-        together.unit
-    });
-    Grouped { shared, texts: members }
+        units.push(together.unit);
+    }
+    Grouped { units, texts: members }
 }
 
-/// Which of `texts` fold together into one unit where that takes least, as [`fold_grouped`]
-/// chooses them, and their fold together; `None` where each takes least alone, in `alone[i]`
-/// bytes, everything keeping it costs included, however the caller would keep it alone.
+/// The groups of `texts` that fold together, each into a unit of its own, as [`fold_grouped`]
+/// groups them: each by its texts' places, with their fold together, the groups in the order of
+/// their first texts. `alone[i]` is what text `i` takes alone, everything keeping it costs
+/// included, however the caller would keep it alone.
+///
+/// The graph of the texts proposes the groups (see [`crate::graph`]), and each is weighed by
+/// folding: those of its texts that take less alone leave it, and those turned away are grouped
+/// again among themselves, by the edges they keep. A text is so offered every group it is joined
+/// to, but one that weighed it and turned it away.
+pub(crate) fn groups(
+    texts: &[&str],
+    alphabet: Alphabet,
+    index: bool,
+    overheads: Overheads,
+    alone: &[usize],
+) -> Vec<(Vec<usize>, Together)> {
+    let graph = Graph::of(texts, index);
+    let all: Vec<usize> = (0..texts.len()).collect();
+    let mut waiting = graph.groups(&all);
+    let mut found = Vec::new();
+    while let Some(component) = waiting.pop() {
+        let member_texts: Vec<&str> = component.iter().map(|&at| texts[at]).collect();
+        let member_alone: Vec<usize> = component.iter().map(|&at| alone[at]).collect();
+        // Where none of them takes less together than alone, each folds alone.
+        let Some((sharing, together)) =
+            group(&member_texts, alphabet, index, overheads, &member_alone)
+        else {
+            continue;
+        };
+        let sharing: Vec<usize> = sharing.into_iter().map(|at| component[at]).collect();
+        let turned_away: Vec<usize> =
+            component.iter().copied().filter(|at| !sharing.contains(at)).collect();
+        waiting.extend(graph.groups(&turned_away));
+        found.push((sharing, together));
+    }
+    found.sort_by_key(|(sharing, _)| sharing[0]);
+    found
+}
+
+/// Which of `texts` fold together into one unit where that takes least, weighed by folding, and
+/// their fold together; `None` where each takes least alone, in `alone[i]` bytes, everything
+/// keeping it costs included.
 pub(crate) fn group(
     texts: &[&str],
     alphabet: Alphabet,
@@ -721,5 +770,51 @@ mod tests {
             }
         }
         assert!(decisions(&choices(2, 1), Alphabet::Base64Url).is_ok(), "the ways it knows read");
+    }
+    /// A text joined to texts of two kinds makes them one component of the graph: half a chapter
+    /// and a part of the listing, joined to the chapters and to the listing's halves. The folds
+    /// still find a group of each kind: the group weighed first turns the other kind away, and
+    /// those turned away group again among themselves, by the edges they keep.
+    #[test]
+    fn a_text_joined_to_two_kinds_leaves_a_group_of_each() {
+        let example = |name: &str| {
+            let path = format!("{}/examples/data/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(path).expect("an example")
+        };
+        let chapter = |n: usize| example(&format!("biblical_text_multiple/chapter_{n:02}.txt"));
+        let listing = example("steam-games-excerpt.tsv");
+        let rows: Vec<&str> = listing.lines().collect();
+        let half = rows.len() / 2;
+        let fifth = chapter(5);
+        let bridge: Vec<&str> = fifth.lines().take(15).chain(rows[..60].iter().copied()).collect();
+        let mut texts: Vec<String> = (1..=4).map(chapter).collect();
+        texts.push(rows[..half].join("\n") + "\n");
+        texts.push(rows[half..].join("\n") + "\n");
+        texts.push(bridge.join("\n") + "\n");
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let all: Vec<usize> = (0..texts.len()).collect();
+        let components = Graph::of(&refs, true).groups(&all);
+        assert_eq!((components.len(), &components[0]), (1, &all), "one component");
+        let grouped = fold_grouped(&texts, Alphabet::Base64Url, true, Overheads::default());
+        let group = |at: usize| match &grouped.texts[at] {
+            Member::Sharing { group, .. } => Some(*group),
+            Member::Alone(_) => None,
+        };
+        let chapters = group(0).expect("the chapters share");
+        assert!((1..4).all(|at| group(at) == Some(chapters)), "{grouped:?}");
+        let listing = group(4).expect("the listing's halves share");
+        assert_eq!(group(5), Some(listing));
+        assert_ne!(chapters, listing, "a group of each kind");
+        for (member, text) in grouped.texts.iter().zip(&texts) {
+            let back = match member {
+                Member::Sharing { group, lines } => {
+                    unfold(lines, &grouped.units[*group], Alphabet::Base64Url, 1 << 24)
+                }
+                Member::Alone(parts) => {
+                    unfold(&parts.lines, &parts.unit, Alphabet::Base64Url, 1 << 24)
+                }
+            };
+            assert!(back.ok().as_ref() == Some(text), "every text comes back");
+        }
     }
 }

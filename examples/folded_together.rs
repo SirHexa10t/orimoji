@@ -1,8 +1,8 @@
 //! Several texts folded three ways, as `.ori` files: all together, sharing one unit kept once in
 //! an `.orinv`; each alone, with a unit of its own; and grouped, as orimoji folds files given
-//! together: those that take less sharing share, and each of the rest folds alone. By default,
-//! Genesis a chapter a file, whose chapters spell much the same, and two drawings among them,
-//! which don't.
+//! together: those with enough in common share a unit, a group of them each, and each of the rest
+//! folds alone. By default, Genesis a chapter a file, whose chapters spell much the same, the
+//! listing cut in two, and two drawings among them, which share nothing.
 //!
 //! ```sh
 //! cargo run --release --example folded_together
@@ -22,7 +22,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         paths.insert(20, format!("{data}/small_braille_kirino.txt"));
         paths.push(format!("{data}/long_ascii_anime_postergirl.txt"));
     }
-    let texts: Vec<String> = paths.iter().map(std::fs::read_to_string).collect::<Result<_, _>>()?;
+    let mut texts: Vec<String> =
+        paths.iter().map(std::fs::read_to_string).collect::<Result<_, _>>()?;
+    if std::env::args().len() == 1 {
+        // The listing, cut in two: halves of one table, which share their index and code.
+        let listing = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/data/steam-games-excerpt.tsv");
+        let listing = std::fs::read_to_string(listing)?;
+        let rows: Vec<&str> = listing.lines().collect();
+        for (half, part) in rows.chunks(rows.len().div_ceil(2)).enumerate() {
+            paths.push(format!("steam-games-excerpt.tsv, half {}", half + 1));
+            texts.push(part.join("\n") + "\n");
+        }
+    }
     let alphabet = Alphabet::Base64Url;
     // Named as the command line names it, after the first file's folder, beside the files.
     let first = Path::new(&paths[0]).canonicalize()?;
@@ -54,29 +65,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let grouped = parts::fold_grouped(&texts, alphabet, true, overheads);
     let took = start.elapsed();
-    let mut grouped_size =
-        grouped.shared.as_ref().map_or(0, |unit| ori::unit_file(unit, alphabet).len());
+    // Each group's .orinv, named as the command line names those in one folder.
+    let names: Vec<String> = (0..grouped.units.len())
+        .map(|group| match group {
+            0 => name.clone(),
+            group => format!("{folder}-{}{}", group + 1, ori::UNIT_SUFFIX),
+        })
+        .collect();
+    let mut grouped_size: usize =
+        grouped.units.iter().map(|unit| ori::unit_file(unit, alphabet).len()).sum();
     for ((path, member), alone) in paths.iter().zip(&grouped.texts).zip(&alone) {
         let file = path.rsplit('/').next().unwrap_or(path);
         let (way, size) = match member {
-            Member::Sharing(lines) => {
-                let unit = grouped.shared.as_ref().expect("a unit to share");
-                ("shares", ori::apart(lines, &name, unit, alphabet).len())
+            Member::Sharing { group, lines } => {
+                let file = ori::apart(lines, &names[*group], &grouped.units[*group], alphabet);
+                (format!("in {}", names[*group]), file.len())
             }
             Member::Alone(folded) => {
-                ("alone ", ori::whole(&folded.lines, &folded.unit, alphabet).len())
+                ("alone".to_string(), ori::whole(&folded.lines, &folded.unit, alphabet).len())
             }
         };
         grouped_size += size;
-        println!("{file}: {way} {size} bytes; alone, {alone}");
+        println!("{file}: {way}, {size} bytes; alone, {alone}");
     }
     let sharing =
-        grouped.texts.iter().filter(|member| matches!(member, Member::Sharing(_))).count();
+        grouped.texts.iter().filter(|member| matches!(member, Member::Sharing { .. })).count();
     println!(
         "\n{} texts: together, {together_size} bytes; each alone, {}; grouped, {grouped_size}, \
-         {sharing} of them sharing {name} ({took:.0?} to group, {together_took:.0?} together)",
+         {sharing} of them in {} ({took:.0?} to group, {together_took:.0?} together)",
         texts.len(),
         alone.iter().sum::<usize>(),
+        match grouped.units.len() {
+            1 => "1 group".to_string(),
+            groups => format!("{groups} groups"),
+        },
     );
     Ok(())
 }

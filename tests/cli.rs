@@ -362,3 +362,72 @@ fn auto_folds_a_drawing_into_an_ori() {
     assert_eq!(std::fs::read_to_string(&drawing).unwrap(), example("small_braille_kirino.txt"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Two chapters and two drawings on the command line: the chapters share an `.orinv`, the
+/// drawings fold alone, and the fold says so.
+#[test]
+fn two_chapters_and_two_drawings_fold_as_one_group_and_two_alone() {
+    let dir = scratch("two-and-two");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let paths = [
+        write("genesis-1.txt", &chapter(1)),
+        write("genesis-2.txt", &chapter(2)),
+        write("kirino.txt", &example("small_braille_kirino.txt")),
+        write("miku.txt", &example("small_filled_blocks_miku.txt")),
+    ];
+    let mut args = vec!["fold", "-s", "text", "--index"];
+    args.extend(paths.iter().map(|path| arg(path)));
+    let (ok, _, said) = orimoji(&args, b"");
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let orinv = dir.join(format!("{name}.orinv"));
+    let shared = format!("2 of them sharing their unit in {}", orinv.display());
+    assert!(ok && said.contains(&shared) && said.contains("the rest each with its own"), "{said}");
+    let alone = std::fs::read_to_string(dir.join("kirino.txt.ori")).unwrap();
+    assert!(alone.starts_with("=== orimoji 3 text base64url ===\n"), "{alone}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Files of two kinds on the command line: a group each, an `.orinv` each, and the fold names both.
+#[test]
+fn files_of_two_kinds_fold_into_a_group_each_on_the_command_line() {
+    let dir = scratch("two-kinds");
+    let listing = example("steam-games-excerpt.tsv");
+    let rows: Vec<&str> = listing.lines().collect();
+    let half = rows.len() / 2;
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let mut paths: Vec<PathBuf> =
+        (1..=4).map(|n| write(&format!("genesis-{n}.txt"), &chapter(n))).collect();
+    paths.push(write("listing-1.tsv", &(rows[..half].join("\n") + "\n")));
+    paths.push(write("listing-2.tsv", &(rows[half..].join("\n") + "\n")));
+    paths.push(write("kirino.txt", &example("small_braille_kirino.txt")));
+    let mut args = vec!["fold", "-s", "text", "--index"];
+    args.extend(paths.iter().map(|path| arg(path)));
+    let (ok, _, said) = orimoji(&args, b"");
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let groups = format!(
+        "in 2 groups sharing a unit each: 4 in {}, 2 in {}; the rest each with its own",
+        dir.join(format!("{name}.orinv")).display(),
+        dir.join(format!("{name}-2.orinv")).display()
+    );
+    assert!(ok && said.contains(&groups), "{said}");
+    assert!(said.contains("each group keeps its own index"), "{said}");
+    for path in &paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut args = vec!["unfold"];
+    let written: Vec<PathBuf> =
+        paths.iter().map(|path| PathBuf::from(format!("{}.ori", path.display()))).collect();
+    args.extend(written.iter().map(|path| arg(path)));
+    let (ok, _, said) = orimoji(&args, b"");
+    assert!(ok, "{said}");
+    assert_eq!(std::fs::read_to_string(&paths[5]).unwrap(), rows[half..].join("\n") + "\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}

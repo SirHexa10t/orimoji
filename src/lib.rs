@@ -111,6 +111,7 @@ mod container;
 mod deadline;
 mod error;
 mod escape;
+mod graph;
 mod sharing;
 
 pub use alphabet::Alphabet;

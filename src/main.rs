@@ -248,8 +248,8 @@ fn fold(args: FoldArgs) -> Result<(), Box<dyn Error>> {
         }
     };
     // What became of the index, how it was decided, and, of several files, how many hold their own
-    // unit or index rather than share one, and how many there are.
-    let (indexing, judged, own, count) = match one_stream {
+    // unit or index rather than share one, how many there are, and in how many groups the rest.
+    let (indexing, judged, own, count, groups) = match one_stream {
         true => {
             let path = args.files.files.first().cloned().unwrap_or_else(|| PathBuf::from("-"));
             let input = read(args.files.files.first())?;
@@ -258,7 +258,7 @@ fn fold(args: FoldArgs) -> Result<(), Box<dyn Error>> {
             let folded = files::fold_stream(&input, &path, &how, like, &into).map_err(hint)?;
             write(args.files.output.as_ref(), folded.text.as_bytes())?;
             said(input.len(), folded.text.len(), &folded.squeeze, "");
-            (folded.indexing, folded.judged, 0, 1)
+            (folded.indexing, folded.judged, 0, 1, 0)
         }
         false => {
             // The files are read by the fold itself; here, only their sizes, before any is
@@ -271,28 +271,41 @@ fn fold(args: FoldArgs) -> Result<(), Box<dyn Error>> {
                 None => files::fold_files(paths, &how, &place),
             }
             .map_err(hint)?;
-            let unit = folded.orinv.as_ref().map_or(0, size_of);
+            let unit: usize = folded.groups.iter().map(|group| size_of(&group.orinv)).sum();
             let size = folded.written.iter().map(size_of).sum::<usize>() + unit;
             let count = folded.written.len();
-            let shared = match (&folded.orinv, folded.sharing.len()) {
-                (Some(orinv), sharing) if sharing == count => {
-                    format!(", their unit in {}", orinv.display())
-                }
-                (Some(orinv), sharing) => format!(
-                    ", {sharing} of them sharing their unit in {}, the rest each with its own: \
-                     they take less alone",
-                    orinv.display()
-                ),
-                (None, _) if count > 1 && folded.squeeze == Squeeze::Text => {
+            let sharing: usize = folded.groups.iter().map(|group| group.files.len()).sum();
+            let shared = match folded.groups.as_slice() {
+                [] if count > 1 && folded.squeeze == Squeeze::Text => {
                     ", each with its own unit: folded together, they would take more".to_string()
                 }
-                (None, _) => String::new(),
+                [] => String::new(),
+                [group] if sharing == count => {
+                    format!(", their unit in {}", group.orinv.display())
+                }
+                [group] => format!(
+                    ", {sharing} of them sharing their unit in {}, the rest each with its own: \
+                     they take less alone",
+                    group.orinv.display()
+                ),
+                groups => {
+                    let each: Vec<String> = groups
+                        .iter()
+                        .map(|group| format!("{} in {}", group.files.len(), group.orinv.display()))
+                        .collect();
+                    let rest = if sharing < count { "; the rest each with its own" } else { "" };
+                    format!(
+                        ", in {} groups sharing a unit each: {}{rest}",
+                        groups.len(),
+                        each.join(", ")
+                    )
+                }
             };
             let written =
                 format!(", {count} file{} written{shared}", if count == 1 { "" } else { "s" });
             said(input, size, &folded.squeeze, &written);
-            let own = if count > 1 { count - folded.sharing.len() } else { 0 };
-            (folded.indexing, folded.judged, own, count)
+            let own = if count > 1 { count - sharing } else { 0 };
+            (folded.indexing, folded.judged, own, count, folded.groups.len())
         }
     };
     if !args.quiet {
@@ -306,6 +319,10 @@ fn fold(args: FoldArgs) -> Result<(), Box<dyn Error>> {
             (Indexing::Off, _) => {}
             (_, own) if own > 0 && own == count => eprintln!(
                 "orimoji: each file keeps its own index with its code, where a list paid for itself"
+            ),
+            _ if groups > 1 => eprintln!(
+                "orimoji: each group keeps its own index with its code, where a list paid for \
+                 itself{rest}"
             ),
             (Indexing::Index(index), _) => {
                 let values = match index.len() {
