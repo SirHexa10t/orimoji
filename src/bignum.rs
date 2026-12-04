@@ -3,6 +3,13 @@
 //! small number, and give its bits. Limbs are `u64`, the least significant first, and never end in
 //! a zero limb, so zero is no limbs at all.
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Nat::div_rem`] has divided on this thread, so a test can count what a way
+    /// of taking a number apart costs.
+    pub(crate) static DIVISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Nat {
     limbs: Vec<u64>,
@@ -15,6 +22,13 @@ impl Nat {
 
     pub(crate) fn one() -> Self {
         Self { limbs: vec![1] }
+    }
+
+    /// The number these limbs are, the least significant first.
+    pub(crate) fn from_limbs(limbs: Vec<u64>) -> Self {
+        let mut number = Self { limbs };
+        number.trim();
+        number
     }
 
     /// `self * factor + addend`, in place.
@@ -33,6 +47,8 @@ impl Nat {
 
     /// Divides by `divisor` in place and gives the remainder.
     pub(crate) fn div_rem(&mut self, divisor: u64) -> u64 {
+        #[cfg(test)]
+        DIVISIONS.with(|divisions| divisions.set(divisions.get() + 1));
         let mut remainder = 0u128;
         for limb in self.limbs.iter_mut().rev() {
             let wide = (remainder << 64) | *limb as u128;
@@ -74,6 +90,7 @@ impl Nat {
     }
 
     /// Sets bit `index` to one.
+    #[cfg(test)]
     pub(crate) fn set_bit(&mut self, index: usize) {
         if self.limbs.len() <= index / 64 {
             self.limbs.resize(index / 64 + 1, 0);

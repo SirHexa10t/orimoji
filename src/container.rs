@@ -123,7 +123,8 @@ fn inflate_tables(header: &Header, lines: &[Line<'_>]) -> Result<Vec<TableLine>,
     let problem = |problem: String| UnfoldError::Table { line: marker, problem };
     // Tables are never more than a few times the body they describe.
     let limit = 64 * packed.len() + (1 << 20);
-    let text = crate::squeeze::deflate::inflate(&packed, &[], Some(limit)).map_err(problem)?;
+    let text = crate::squeeze::deflate::inflate(&packed, limit)
+        .map_err(|error| problem(error.to_string()))?;
     let text =
         String::from_utf8(text).map_err(|_| problem("the deflated tables aren't UTF-8".into()))?;
     Ok(text.split('\n').map(|text| TableLine { number: marker, text: text.to_string() }).collect())

@@ -21,17 +21,18 @@ pub(crate) fn squeeze(_: &[u8], _: i32) -> Result<Squeezed, FoldError> {
 }
 
 #[cfg(feature = "zstd")]
-pub(crate) fn unsqueeze(folded: &Folded<'_>) -> Result<Vec<u8>, UnfoldError> {
+pub(crate) fn unsqueeze(folded: &Folded<'_>, limit: usize) -> Result<Vec<u8>, UnfoldError> {
+    let size = super::size_within(folded, limit)?;
     let stream = super::stream_of(folded)?;
     let line = folded.body.first().copied().expect("a body has a line");
     // Room for exactly the size the header names, so a damaged stream can't ask for more.
-    let unfolded = zstd::bulk::decompress(&stream, super::size(folded)?).map_err(|error| {
+    let unfolded = zstd::bulk::decompress(&stream, size).map_err(|error| {
         super::corrupt(&line, &format!("this zstd doesn't decompress: {error}"))
     })?;
     super::sized(folded, unfolded)
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(crate) fn unsqueeze(_: &Folded<'_>) -> Result<Vec<u8>, UnfoldError> {
+pub(crate) fn unsqueeze(_: &Folded<'_>, _: usize) -> Result<Vec<u8>, UnfoldError> {
     Err(UnfoldError::NoZstd)
 }

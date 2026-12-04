@@ -149,9 +149,12 @@ Files of the other squeezes fold each on its own, into a folded file.
 | `orimoji measure [FILE]` | folds it every way and compares characters, bytes, width, and what git stores |
 | `orimoji alphabets` | lists the alphabets, and what a character of each costs |
 
-`unfold` takes `--orinv FILE` (the `.orinv` of `.ori` files, when it isn't where they name it),
-`--index FILE` (the index of a first-format fold, which kept it beside the text), `--in-place`,
-`--suffix` and `--output` too. `fold` takes:
+`unfold` takes `--max-size SIZE`, the most its files may come to together, as in `500M` or `2G` (by
+default there is no limit): a folded file can stand for a thousand times its size and more, and one
+that would pass it is refused before it does, with nothing written. It takes `--orinv FILE` (the
+`.orinv` of `.ori` files, when it isn't where they name it), `--index FILE` (the index of a
+first-format fold, which kept it beside the text), `--in-place`, `--suffix` and `--output` too.
+`fold` takes:
 
 | Option | Does |
 |---|---|
@@ -202,6 +205,10 @@ let newer = std::fs::read("listing-next.tsv")?;
 let next = orimoji::fold_using_data_of(&newer, &folded.text, None, &how)?;
 assert_eq!(orimoji::unfold(&next, None)?, newer);
 ```
+
+`orimoji::unfold` puts no limit on what a text comes to, so text from elsewhere unfolds with
+`orimoji::unfold_within` and a limit instead, which refuses a fold that would come to more before
+making it; `orimoji::size_limit` reads limits like `500M`.
 
 `orimoji::files` folds and unfolds files exactly as the command line does: in place or beside
 themselves (`Output::InPlace`, `Output::Suffix`), text and table files together into `.ori` files

@@ -87,6 +87,10 @@
 //! text or the table squeeze folds together share one unit, in an `.orinv` beside them ([`ori`]);
 //! files of any other squeeze fold each on its own.
 //!
+//! A folded text can ask for far more than its own size: a line of a few bytes can stand for
+//! megabytes. Text from elsewhere unfolds with [`unfold_within`] and a limit, as files do, and one
+//! that would come to more is refused before it does.
+//!
 //! # Parts
 //!
 //! A program with a file format of its own folds into [`parts`] instead: the lines, and their
@@ -466,6 +470,41 @@ pub fn time_limit(text: &str) -> Result<Duration, String> {
         .map_err(|_| format!("`{text}` is no time this can wait"))
 }
 
+/// A size as people write it: a number of bytes, or a number then `K`, `M`, `G` or `T`, each 1024
+/// of the one before (also written `KiB`, `MiB`, `GiB` and `TiB`), as in `4096`, `500M` or `1.5G`;
+/// or `none`, for no limit (`usize::MAX`).
+pub fn size_limit(text: &str) -> Result<usize, String> {
+    let text = text.trim();
+    if text == "none" {
+        return Ok(usize::MAX);
+    }
+    let split = text.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let power = match unit {
+        "" => 0,
+        "K" | "KiB" => 1,
+        "M" | "MiB" => 2,
+        "G" | "GiB" => 3,
+        "T" | "TiB" => 4,
+        _ => {
+            return Err(format!(
+                "`{text}` is no size: a number of bytes, or a number then K, M, G or T, as in 500M \
+                 or 2G; or none"
+            ));
+        }
+    };
+    if power == 0 {
+        return number.parse().map_err(|_| format!("`{text}` is no whole number of bytes"));
+    }
+    let number: f64 =
+        number.parse().map_err(|_| format!("`{text}` has no number before its unit"))?;
+    let bytes = (number * 1024f64.powi(power)).floor();
+    match bytes < usize::MAX as f64 {
+        true => Ok(bytes as usize),
+        false => Err(format!("`{text}` is more than this machine can count")),
+    }
+}
+
 /// `input`, folded with the data of `previous`, an earlier fold of an earlier version of it: its
 /// tables, and `index`, the index that fold needs, if any. Every line the two have in common folds
 /// to the same body line, and the index stays as it was: what the old tables and index don't hold
@@ -529,12 +568,24 @@ fn ori_using_data_of(
 
 /// What a folded text holds, given the index it was folded with, if it needs one and doesn't keep
 /// it inside. An `.ori` unfolds here too, when it holds its unit; one whose lines were folded
-/// together with other files' unfolds with [`ori::unfold`], given their unit.
+/// together with other files' unfolds with [`ori::unfold`], given their unit. Nothing limits what
+/// it comes to: for text from elsewhere, [`unfold_within`].
 pub fn unfold(folded: &str, index: Option<&Index>) -> Result<Vec<u8>, UnfoldError> {
+    unfold_within(folded, index, usize::MAX)
+}
+
+/// [`unfold`], refused ([`UnfoldError::TooLarge`]) where the text would come to more than `limit`
+/// bytes, before those bytes are made: a damaged or hostile text asks for no more memory than
+/// that, however much it says it holds.
+pub fn unfold_within(
+    folded: &str,
+    index: Option<&Index>,
+    limit: usize,
+) -> Result<Vec<u8>, UnfoldError> {
     if ori::is_ori(folded) {
-        return ori::unfold(folded, None, usize::MAX).map(String::into_bytes);
+        return ori::unfold(folded, None, limit).map(String::into_bytes);
     }
-    squeeze::unsqueeze(&container::parse(folded)?, index)
+    squeeze::unsqueeze(&container::parse(folded)?, index, limit)
 }
 
 /// Whether `folded` needs an index given to unfold, and so whether one has to be kept with it:

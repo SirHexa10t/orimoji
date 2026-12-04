@@ -466,6 +466,199 @@ fn time_limits_read_as_people_write_them() {
 }
 
 #[test]
+fn size_limits_read_as_people_write_them() {
+    for (text, expected) in [
+        ("0", 0),
+        ("4096", 4096),
+        ("1K", 1 << 10),
+        ("1.5K", 1536),
+        ("500M", 500 << 20),
+        ("2G", 2 << 30),
+        ("1T", 1 << 40),
+        ("1KiB", 1 << 10),
+        ("3GiB", 3 << 30),
+        (" 64M ", 64 << 20),
+        ("none", usize::MAX),
+    ] {
+        assert_eq!(orimoji::size_limit(text), Ok(expected), "{text}");
+    }
+    for text in ["", "K", "1X", "-1K", "1e3", "1 K", "1k", "1GB", "1.5", "99999999999999999999"] {
+        assert!(orimoji::size_limit(text).is_err(), "{text:?}");
+    }
+}
+
+/// Every squeeze, into a folded file or an `.ori`, its index inside, beside it or none, unfolds
+/// within exactly the size it gives back, and is refused a byte short: a limit holds on every path
+/// an unfold takes.
+#[test]
+fn every_fold_unfolds_within_its_own_size_and_not_a_byte_less() {
+    let inputs = [
+        example("steam-games-excerpt.tsv"),
+        format!("{}\nshort\n\n{}", "x".repeat(3000), "ab ".repeat(700)).into_bytes(),
+    ];
+    for input in &inputs {
+        for squeeze in squeezes() {
+            let plain = Fold::new(squeeze.clone(), Alphabet::Base64Url);
+            let mut ways = vec![plain.clone()];
+            if squeeze.has_tables() {
+                let indexed = plain.clone().indexed();
+                ways.push(Fold { readable: true, ..indexed.clone() });
+                ways.push(Fold { index_inside: false, ..indexed.clone() });
+                ways.push(indexed);
+            }
+            for how in ways {
+                let folded = match orimoji::fold(input, &how) {
+                    Ok(folded) => folded,
+                    Err(FoldError::NotATable) => continue,
+                    Err(error) => panic!("{}: {error}", squeeze.describe()),
+                };
+                let (text, index, size) = (&folded.text, folded.indexing.index(), input.len());
+                let back = orimoji::unfold_within(text, index, size);
+                assert_eq!(back.as_deref().ok(), Some(&input[..]), "{}", squeeze.describe());
+                match orimoji::unfold_within(text, index, size - 1) {
+                    Err(UnfoldError::TooLarge { limit, .. }) => assert_eq!(limit, size - 1),
+                    other => panic!("{} a byte short: {other:?}", squeeze.describe()),
+                }
+            }
+        }
+    }
+}
+
+/// A folded file can ask for far more than its own size, as a hostile one would: a line of one
+/// character 409,600 times folds into a few hundred bytes, and copied over and over, 10,000 copies
+/// would unfold to 4 GB. Within a limit, it is refused by the line that would pass it, before that
+/// line is made, from a folded file or an `.ori`.
+#[test]
+fn a_file_asking_for_more_than_its_limit_is_refused_before_it_is_made() {
+    let line = "-".repeat(409_600);
+    let text = Fold::new(Squeeze::Text, Alphabet::Base64Url);
+    for how in [Fold { readable: true, ..text.clone() }, text] {
+        let folded = orimoji::fold(format!("{line}\n{line}").as_bytes(), &how).unwrap().text;
+        let (head, body) = folded.split_once("=== body ===\n").expect("a body");
+        let first = body.lines().next().expect("a line");
+        assert!(first.len() < 500, "runs take a few bytes: {} for 409,600", first.len());
+        let copies = |n: usize| format!("{head}=== body ===\n{}", format!("{first}\n").repeat(n));
+        let three = [line.as_str(); 3].join("\n").into_bytes();
+        assert_eq!(orimoji::unfold_within(&copies(3), None, three.len()).unwrap(), three);
+        // Two lines and the newline between them come to 819,201 bytes: the third would pass a
+        // megabyte.
+        let third = head.lines().count() + 1 + 3;
+        match orimoji::unfold_within(&copies(10_000), None, 1 << 20) {
+            Err(UnfoldError::TooLarge { line, limit }) => {
+                assert_eq!((line, limit), (third, 1 << 20));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A deflated line inflates to as much as a thousand times its size: 8 MiB of one byte fold into
+/// a few kilobytes, and within a megabyte their unfold is refused before it passes it.
+#[test]
+fn a_deflated_line_is_refused_once_it_inflates_past_the_limit() {
+    let line = vec![b'a'; 8 << 20];
+    for lean in [Some(0), Some(1)] {
+        let how = Fold::new(Squeeze::Deflate { lean }, Alphabet::Base64Url);
+        let folded = orimoji::fold(&line, &how).unwrap().text;
+        assert!(folded.len() < 20_000, "{} bytes", folded.len());
+        match orimoji::unfold_within(&folded, None, 1 << 20) {
+            Err(UnfoldError::TooLarge { limit, .. }) => assert_eq!(limit, 1 << 20),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(orimoji::unfold_within(&folded, None, line.len()).unwrap(), line);
+    }
+}
+
+/// Deflate reaches back no further than its window, 32 KiB, so a line leaning on more than that
+/// of the lines above it leans on their end alone, folding and unfolding alike. Each line here is
+/// the one above it turned around, by more than the window or by less, and some 40 KiB long, more
+/// than inflates at a time.
+#[test]
+fn lines_leaning_on_more_than_deflates_window_unfold_as_they_were() {
+    let mut seed = 7_u64;
+    let words = ["fold", "unfold", "line", "window", "piece", "lean", "above"];
+    let first: String = (0..7000)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            words[(seed >> 33) as usize % words.len()]
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lines = vec![first];
+    for turn in [3000, 12_000, 30_000, 500, 20_000, 9000] {
+        let above = lines.last().unwrap();
+        lines.push(format!("{}{}", &above[turn..], &above[..turn]));
+    }
+    assert!(lines.iter().all(|line| line.len() > 40 << 10));
+    let text = lines.join("\n");
+    let folded = |lean| {
+        let how = Fold::new(Squeeze::Deflate { lean: Some(lean) }, Alphabet::Base64Url);
+        orimoji::fold(text.as_bytes(), &how).unwrap().text
+    };
+    for lean in [1, 3] {
+        let leaning = folded(lean);
+        assert!(leaning.len() < folded(0).len() * 2 / 3, "lean={lean} leans on nothing");
+        assert_eq!(orimoji::unfold(&leaning, None).unwrap(), text.as_bytes(), "lean={lean}");
+        let unfolded = orimoji::unfold_within(&leaning, None, text.len()).unwrap();
+        assert_eq!(unfolded, text.as_bytes(), "lean={lean}");
+    }
+}
+
+/// pack takes a line's digits off a word of them at a time, as many as its base lets a `u64` hold:
+/// with 3,000 characters five, so a segment of 256 leaves one over. Lines of every length around a
+/// segment, folded and unfolded whole, give back the same text, and within exactly its size.
+#[test]
+fn pack_gives_back_thousands_of_characters_on_lines_around_its_segments() {
+    let chars: Vec<char> = (0x4e00..0x4e00 + 3000).filter_map(char::from_u32).collect();
+    let mut seed = 5_u64;
+    let lengths = [0, 1, 4, 5, 6, 255, 256, 257, 260, 511, 512, 513, 768, 1000, 4096];
+    let text = lengths
+        .iter()
+        .map(|&len| {
+            (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    chars[(seed >> 33) as usize % chars.len()]
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let how = Fold::new(Squeeze::Pack, Alphabet::Base64Url);
+    let folded = orimoji::fold(text.as_bytes(), &how).unwrap().text;
+    assert_eq!(orimoji::unfold(&folded, None).unwrap(), text.as_bytes());
+    assert_eq!(orimoji::unfold_within(&folded, None, text.len()).unwrap(), text.as_bytes());
+}
+
+/// A whole-file fold says what size it folded, and that bounds its unfold. A size past the limit
+/// is refused on the header's line, before anything is unfolded; with no limit, a size the stream
+/// doesn't come to is damage.
+#[test]
+fn a_whole_file_claiming_more_than_its_limit_is_refused_before_it_unfolds() {
+    let whole = [
+        Squeeze::None { whole: true },
+        Squeeze::Deflate { lean: None },
+        Squeeze::Zstd { level: 3 },
+    ];
+    for squeeze in whole {
+        let how = Fold::new(squeeze.clone(), Alphabet::Base64Url);
+        let folded = orimoji::fold(b"abc\ndef\n", &how).unwrap().text;
+        assert!(folded.contains(" size=8 "), "{folded}");
+        let claims = folded.replace(" size=8 ", " size=1099511627776 ");
+        match orimoji::unfold_within(&claims, None, 1 << 30) {
+            Err(UnfoldError::TooLarge { line, limit }) => assert_eq!((line, limit), (1, 1 << 30)),
+            other => panic!("{}: {other:?}", squeeze.describe()),
+        }
+        match orimoji::unfold(&claims, None) {
+            Err(UnfoldError::Corrupt { .. }) => {}
+            other => panic!("{}: {other:?}", squeeze.describe()),
+        }
+    }
+}
+
+#[test]
 fn a_measured_fold_keeps_whichever_way_is_smaller() {
     let hour = std::time::Duration::from_secs(3600);
     // On the ASCII art, the few words the estimates list cost more than they save: so a fold of

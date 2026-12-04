@@ -80,11 +80,6 @@ numbers behind them are in [observations.md](observations.md).
   symbol, deflated, every three alike as a run, and counts in Elias gamma. On arterminal's drawings
   the parts take 3,783, 379 and 567 B for the characters, a folded file of them 4,084, 698 and 738.
   A folded file could name the compact table in its header, and the choices with it.
-- **A bound on what a folded file unfolds to.** Parts, and `.ori` files in the library
-  (`ori::unfold`), unfold within a limit their caller gives, refused before more is made; a folded
-  file doesn't, nor does the command line give an `.ori` one, and a file made to do harm can stand
-  for far more than its caller would ever accept. The same limit, checked as each line is read,
-  would refuse it; only the whole-file folds stop now, at their `size=`.
 - **An index given as a key.** A caller that already holds the values worth indexing could hand them
   to the fold, instead of orimoji choosing an index and the caller keeping it. arterminal needed it
   while orimoji folded a drawing's colours with its characters: Miku's index was 153 B of escapes
@@ -101,11 +96,12 @@ numbers behind them are in [observations.md](observations.md).
 - **`auto`, measured every way.** Measuring, `auto` weighs the squeeze it chose without its index;
   it could weigh every candidate both ways instead, for about twice the time.
 - **Unfolding on every core.** The line squeezes fold on every core and unfold on one, so the
-  listing unfolds slower than it folds, in about 0.5 s against 0.3. A text's lines unfold each on
-  its own, as pack's do; deflate's lean on the lines above them as unfolded, so they unfold in
-  order. A table's rows hang on the numbers in the rows above, which a chunk can't know until
-  the chunks above it are read; but its bits read without them, so each chunk could be read twice,
-  as folding reads it: once for the numbers it leaves, then into text from the numbers above it.
+  listing unfolds slower than it folds, in about 0.5 s against 0.3, and by pack in 2.4 s against
+  0.23. A text's lines unfold each on its own, as pack's do; deflate's lean on the lines above them
+  as unfolded, so they unfold in order. A table's rows hang on the numbers in the rows above, which
+  a chunk can't know until the chunks above it are read; but its bits read without them, so each
+  chunk could be read twice, as folding reads it: once for the numbers it leaves, then into text
+  from the numbers above it.
 
 ## At the end
 

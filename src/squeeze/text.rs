@@ -283,6 +283,7 @@ impl TextCode {
     }
 
     /// What [`TextCode::write`] spelled, or `None` where the bits don't spell it.
+    #[cfg(test)]
     pub(crate) fn read(&self, reader: &mut BitReader<'_>) -> Option<String> {
         self.read_within(reader, usize::MAX).ok()
     }
@@ -965,14 +966,18 @@ fn read_code(folded: &Folded<'_>, index: Option<&Index>) -> Result<TextCode, Unf
     TextCode::from_table(&symbols.1, index)
 }
 
+/// What a folded file of the text squeeze holds: refused at the line that would take it past
+/// `limit` bytes, before that line is made.
 pub(crate) fn unsqueeze(
     folded: &Folded<'_>,
     index: Option<&Index>,
+    limit: usize,
 ) -> Result<Vec<u8>, UnfoldError> {
     let code = read_code(folded, index)?;
     let mut out = Vec::new();
     for (at, line) in folded.body.iter().enumerate() {
         if at > 0 {
+            super::newline_fits(out.len(), line, limit)?;
             out.push(b'\n');
         }
         if line.text.is_empty() {
@@ -980,10 +985,11 @@ pub(crate) fn unsqueeze(
         }
         let bits = super::bits_of(folded, line)?;
         let mut reader = bits.reader();
-        let text = code.read(&mut reader).filter(|_| reader.rest_is_zero());
-        out.extend_from_slice(
-            text.ok_or_else(|| super::corrupt(line, "these bits spell no line"))?.as_bytes(),
-        );
+        match code.read_within(&mut reader, limit - out.len()) {
+            Ok(text) if reader.rest_is_zero() => out.extend_from_slice(text.as_bytes()),
+            Err(Misread::TooLarge) => return Err(super::too_large(line, limit)),
+            _ => return Err(super::corrupt(line, "these bits spell no line")),
+        }
     }
     Ok(out)
 }

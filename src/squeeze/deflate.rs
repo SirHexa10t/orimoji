@@ -7,6 +7,7 @@ use crate::container::Folded;
 use crate::error::{FoldError, UnfoldError};
 use crate::parallel;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use std::collections::VecDeque;
 
 pub(crate) fn squeeze(input: &[u8], lean: Option<usize>) -> Result<Squeezed, FoldError> {
     let Some(lean) = lean else {
@@ -43,32 +44,47 @@ pub(crate) fn squeeze(input: &[u8], lean: Option<usize>) -> Result<Squeezed, Fol
     })
 }
 
-pub(crate) fn unsqueeze(folded: &Folded<'_>) -> Result<Vec<u8>, UnfoldError> {
+pub(crate) fn unsqueeze(folded: &Folded<'_>, limit: usize) -> Result<Vec<u8>, UnfoldError> {
     if folded.header.has("whole") {
+        let size = super::size_within(folded, limit)?;
         let stream = super::stream_of(folded)?;
         let line = folded.body.first().copied().expect("a body has a line");
-        let unfolded = inflate(&stream, &[], Some(super::size(folded)?));
-        return super::sized(folded, unfolded.map_err(|problem| super::corrupt(&line, &problem))?);
+        let unfolded = inflate(&stream, size);
+        let problem = |error: Inflate| super::corrupt(&line, &error.to_string());
+        return super::sized(folded, unfolded.map_err(problem)?);
     }
     let lean: usize =
         folded.header.value("lean").and_then(|lean| lean.parse().ok()).ok_or_else(|| {
             UnfoldError::Header("deflate a line at a time needs `lean=<lines>`".into())
         })?;
-    let mut lines: Vec<Vec<u8>> = Vec::with_capacity(folded.body.len());
-    for line in &folded.body {
-        let unfolded = match line.text.is_empty() {
-            true => Vec::new(),
-            false => {
-                let bytes = super::bytes_of(folded, line)?;
-                let above: Vec<&[u8]> =
-                    lines[lines.len().saturating_sub(lean)..].iter().map(Vec::as_slice).collect();
-                inflate(&bytes, &dictionary(&above), None)
-                    .map_err(|problem| super::corrupt(line, &problem))?
+    // The lines a line leans on are the end of what is unfolded so far, each with its newline:
+    // they are read where they lie, from where the first of them starts, and the line inflates
+    // onto them.
+    let mut out = Vec::new();
+    let mut leaned_on: VecDeque<usize> = VecDeque::new();
+    for (at, line) in folded.body.iter().enumerate() {
+        if at > 0 {
+            super::newline_fits(out.len(), line, limit)?;
+            out.push(b'\n');
+        }
+        let start = out.len();
+        if !line.text.is_empty() {
+            let bytes = super::bytes_of(folded, line)?;
+            let from = leaned_on.front().copied().unwrap_or(start);
+            match inflate_onto(&bytes, &mut out, from, limit) {
+                Ok(()) => {}
+                Err(Inflate::TooLarge) => return Err(super::too_large(line, limit)),
+                Err(Inflate::Corrupt(problem)) => return Err(super::corrupt(line, &problem)),
             }
-        };
-        lines.push(unfolded);
+        }
+        if lean > 0 {
+            leaned_on.push_back(start);
+            if leaned_on.len() > lean {
+                leaned_on.pop_front();
+            }
+        }
     }
-    Ok(lines.join(&b'\n'))
+    Ok(out)
 }
 
 /// The lines above, each with its newline, as the dictionary for the next one.
@@ -97,35 +113,71 @@ pub(crate) fn deflate(data: &[u8], dictionary: &[u8]) -> Result<Vec<u8>, FoldErr
     }
 }
 
-/// `data` inflated, refused once it passes `limit` bytes.
-pub(crate) fn inflate(
-    data: &[u8],
-    dictionary: &[u8],
-    limit: Option<usize>,
-) -> Result<Vec<u8>, String> {
-    let mut decompress = Decompress::new(false);
-    if !dictionary.is_empty() {
-        decompress.set_dictionary(dictionary).map_err(|error| error.to_string())?;
+/// Why [`inflate`] gave nothing back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Inflate {
+    /// The bytes are no deflate stream, or not only one: why.
+    Corrupt(String),
+    /// They inflate past the size they were given.
+    TooLarge,
+}
+
+impl std::fmt::Display for Inflate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Inflate::Corrupt(problem) => f.write_str(problem),
+            Inflate::TooLarge => f.write_str("this deflate inflates past the size it was given"),
+        }
     }
-    let mut out = Vec::with_capacity(data.len() * 3 + 64);
+}
+
+/// `data` inflated, refused once it passes `limit` bytes.
+pub(crate) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, Inflate> {
+    let mut out = Vec::with_capacity((data.len() * 3 + 64).min(limit.saturating_add(1)));
+    inflate_onto(data, &mut out, 0, limit)?;
+    Ok(out)
+}
+
+/// `data` inflated onto the end of `out`, leaning on what `out` holds from `leaning` on as its
+/// dictionary: refused once `out` passes `limit` bytes, and never given room for more than one
+/// byte past them, so a stream that would make more makes no more than that.
+fn inflate_onto(
+    data: &[u8],
+    out: &mut Vec<u8>,
+    leaning: usize,
+    limit: usize,
+) -> Result<(), Inflate> {
+    let corrupt = |problem: String| Inflate::Corrupt(problem);
+    let mut decompress = Decompress::new(false);
+    if leaning < out.len() {
+        let dictionary = &out[leaning..];
+        decompress.set_dictionary(dictionary).map_err(|error| corrupt(error.to_string()))?;
+    }
+    // Deflate fills all the room it is given, so room past the limit, as a push could leave, is
+    // handed back first.
+    let most = limit.saturating_add(1);
+    if out.capacity() > most {
+        out.shrink_to(most);
+    }
     loop {
+        if out.len() == out.capacity() {
+            // Twice the capacity, up to `most` exactly, which `reserve` could double past.
+            out.reserve_exact(out.capacity().max(4096).min(most - out.len()));
+        }
         let (before_in, before_out) = (decompress.total_in(), decompress.total_out());
-        let input = &data[decompress.total_in() as usize..];
         let status = decompress
-            .decompress_vec(input, &mut out, FlushDecompress::Finish)
-            .map_err(|error| format!("this deflate doesn't inflate: {error}"))?;
-        if limit.is_some_and(|limit| out.len() > limit) {
-            return Err("this deflate inflates past the size it was given".into());
+            .decompress_vec(&data[before_in as usize..], out, FlushDecompress::Finish)
+            .map_err(|error| corrupt(format!("this deflate doesn't inflate: {error}")))?;
+        if out.len() > limit {
+            return Err(Inflate::TooLarge);
         }
         match status {
-            Status::StreamEnd if decompress.total_in() as usize == data.len() => return Ok(out),
-            Status::StreamEnd => return Err("bytes follow the end of the deflate stream".into()),
-            _ if out.len() == out.capacity() => {
-                let room = limit.map_or(usize::MAX, |limit| limit + 1 - out.len().min(limit));
-                out.reserve(out.capacity().max(4096).min(room.max(1)));
+            Status::StreamEnd if decompress.total_in() as usize == data.len() => return Ok(()),
+            Status::StreamEnd => {
+                return Err(corrupt("bytes follow the end of the deflate stream".into()));
             }
             _ if (decompress.total_in(), decompress.total_out()) == (before_in, before_out) => {
-                return Err("the deflate stream is cut short".into());
+                return Err(corrupt("the deflate stream is cut short".into()));
             }
             _ => {}
         }
@@ -148,6 +200,26 @@ pub(crate) fn git_size(data: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However much room what a stream inflates onto has to spare, the stream makes no more than
+    /// one byte past the limit before it is refused; a stream of exactly the limit inflates.
+    #[test]
+    fn an_inflate_makes_no_more_than_a_byte_past_its_limit() {
+        let made = vec![b'a'; 1 << 20];
+        let data = deflate(&made, &[]).unwrap();
+        let mut out = Vec::with_capacity(4 << 20);
+        out.extend_from_slice(b"above\n");
+        let refused = inflate_onto(&data, &mut out, 0, 1006);
+        assert!(matches!(refused, Err(Inflate::TooLarge)), "{refused:?}");
+        assert_eq!(out.len(), 1007);
+        let mut out = Vec::with_capacity(4 << 20);
+        out.extend_from_slice(b"above\n");
+        inflate_onto(&data, &mut out, 0, 6 + made.len()).unwrap();
+        assert_eq!(&out[6..], made);
+        assert!(matches!(inflate(&data, made.len() - 1), Err(Inflate::TooLarge)));
+        assert_eq!(inflate(&data, made.len()).unwrap(), made);
+        assert_eq!(inflate(&data, usize::MAX).unwrap(), made);
+    }
 
     /// A text of many chunks deflates on every core as it would a line at a time on one, each
     /// line leaning on the lines above it in the text, however the lines were shared.

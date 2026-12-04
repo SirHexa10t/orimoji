@@ -5,8 +5,9 @@
 //!
 //! Every file is folded (or unfolded) before any is written, so a file that fails leaves all of
 //! them as they were. Each is then written whole to a temporary file beside it and renamed into
-//! place, keeping the permissions of a file it replaces. What a folded file needs to unfold is
-//! never written apart from it:
+//! place, keeping the permissions of a file it replaces. An unfold, holding every file until all
+//! have unfolded, takes a limit on what they come to together: the file that would pass it is
+//! refused before it does. What a folded file needs to unfold is never written apart from it:
 //!
 //! - **The text and table squeezes** write [`crate::ori`] files. One file folds alone into its
 //!   `.ori`, its unit inside it. More than one fold together where that takes less, in as many
@@ -32,7 +33,8 @@
 //! for group in &folded.groups {
 //!     println!("{:?} share {}", group.files, group.orinv.display());
 //! }
-//! files::unfold_files(&folded.written, None, None, &Output::default())?; // a.txt, b.txt again
+//! // a.txt and b.txt again, refused if they would come to more than 1 GiB together:
+//! files::unfold_files(&folded.written, None, None, &Output::default(), 1 << 30)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -126,6 +128,15 @@ pub enum FilesError {
     NotOrinv {
         path: PathBuf,
     },
+    /// The files would unfold to more than `limit` bytes together, the most one unfold makes, as it
+    /// holds them all until each has unfolded: `path` would pass it at its line `line`, after the
+    /// `after` bytes the files before it came to. Refused before those bytes are made.
+    TooLarge {
+        path: PathBuf,
+        line: usize,
+        limit: usize,
+        after: usize,
+    },
 }
 
 impl fmt::Display for FilesError {
@@ -152,6 +163,16 @@ impl fmt::Display for FilesError {
             FilesError::NotOrinv { path } => {
                 write!(f, "{}: this file holds no unit, so it is no .orinv", path.display())
             }
+            FilesError::TooLarge { path, line, limit, after: 0 } => {
+                let path = path.display();
+                write!(f, "{path}: line {line}: it would unfold to more than {limit} bytes")
+            }
+            FilesError::TooLarge { path, line, limit, after } => write!(
+                f,
+                "{}: line {line}: it would unfold to more than {limit} bytes with the files before \
+                 it ({after} bytes)",
+                path.display()
+            ),
         }
     }
 }
@@ -808,17 +829,19 @@ pub fn fold_stream(
 /// `text`, read from `path` (`-` for standard input), unfolded as the command line unfolds one
 /// stream: a folded file of format 1 keeping its index beside it, with `index`; an `.ori` whose
 /// lines are apart from their unit, with the `.orinv` at `orinv` when given, and otherwise the one
-/// it names, as a path from the folder `from`.
+/// it names, as a path from the folder `from`. Refused ([`FilesError::TooLarge`]) where it would
+/// come to more than `limit` bytes, before those bytes are made.
 pub fn unfold_stream(
     text: &str,
     path: &Path,
     index: Option<&Index>,
     orinv: Option<&Path>,
     from: &Path,
+    limit: usize,
 ) -> Result<Vec<u8>, FilesError> {
-    let refused = |error| FilesError::Unfold { path: path.to_path_buf(), error };
+    let refused = |error| refusal(path, error, limit, 0);
     if !ori::is_ori(text) {
-        return crate::unfold(text, index).map_err(refused);
+        return crate::unfold_within(text, index, limit).map_err(refused);
     }
     let unit = match ori::read(text).map_err(refused)? {
         OriFile::Apart { kind, orinv: named, .. } => Some(match orinv {
@@ -833,7 +856,18 @@ pub fn unfold_stream(
         }),
         _ => None,
     };
-    Ok(ori::unfold(text, unit.as_ref(), usize::MAX).map_err(refused)?.into_bytes())
+    Ok(ori::unfold(text, unit.as_ref(), limit).map_err(refused)?.into_bytes())
+}
+
+/// What refused the unfold of the file at `path`, after the `after` bytes the files before it came
+/// to, `limit` being the most they come to together.
+fn refusal(path: &Path, error: UnfoldError, limit: usize, after: usize) -> FilesError {
+    match error {
+        UnfoldError::TooLarge { line, .. } => {
+            FilesError::TooLarge { path: path.to_path_buf(), line, limit, after }
+        }
+        error => FilesError::Unfold { path: path.to_path_buf(), error },
+    }
 }
 
 /// The folder `path` is in: `.` for a bare name.
@@ -847,22 +881,27 @@ fn folder_of(path: &Path) -> &Path {
 /// Unfolds the files at `paths`, writing each where `output` says, and gives back where each was
 /// written. A folded file of format 1 that keeps its index beside it unfolds with `index`; an
 /// `.ori` whose lines are apart from their unit, with the `.orinv` at `orinv` when given, and the
-/// one it names otherwise.
+/// one it names otherwise. Every file is held until all have unfolded, so they come to no more
+/// than `limit` bytes together: the file that would pass it is refused
+/// ([`FilesError::TooLarge`]) before it does, and nothing is written.
 pub fn unfold_files<P: AsRef<Path>>(
     paths: &[P],
     index: Option<&Index>,
     orinv: Option<&Path>,
     output: &Output,
+    limit: usize,
 ) -> Result<Vec<PathBuf>, FilesError> {
     let given = orinv.map(read_unit).transpose()?.map(|(kind, unit, _)| (kind, unit));
     let mut units: HashMap<PathBuf, (Kind, Unit)> = HashMap::new();
     let mut unfolded = Vec::with_capacity(paths.len());
+    let mut after = 0;
     for path in paths {
         let path = path.as_ref();
         let text = read_text(path)?;
-        let refused = |error| FilesError::Unfold { path: path.to_path_buf(), error };
+        let room = limit - after;
+        let refused = move |error| refusal(path, error, limit, after);
         let bytes = match ori::is_ori(&text) {
-            false => crate::unfold(&text, index).map_err(refused)?,
+            false => crate::unfold_within(&text, index, room).map_err(refused)?,
             true => {
                 let unit = match (ori::read(&text).map_err(refused)?, &given) {
                     (OriFile::Apart { kind, .. }, Some((its, unit))) => {
@@ -879,9 +918,10 @@ pub fn unfold_files<P: AsRef<Path>>(
                     }
                     _ => None,
                 };
-                ori::unfold(&text, unit.as_ref(), usize::MAX).map_err(refused)?.into_bytes()
+                ori::unfold(&text, unit.as_ref(), room).map_err(refused)?.into_bytes()
             }
         };
+        after += bytes.len();
         unfolded.push((unfolded_name(path, output), bytes));
     }
     for (target, bytes) in &unfolded {

@@ -313,6 +313,37 @@ Two changes went with buffering. A fold used to hold its body twice at its end, 
 folded text: `pack` peaked at 380 MiB and `none` at 243 MiB. And `auto` used to fold the squeeze it
 chose a second time: `auto --index` took 7.4 s and peaked at 413 MiB.
 
+## Unfolding within a limit
+
+A folded file can stand for far more than its size, as two made to show: a folded file of 2.7 MB,
+one deflated line of 2 GiB of one byte, and an `.ori` of 1.3 MB whose one line, a long run, is
+copied 5,000 times, which unfolds to 2 GB. With no limit, the first unfolds at a peak of 2,063 MiB,
+the line inflated where it goes, where it took 4,113 MiB inflated apart and then added to the rest;
+the second at 1,967 MiB, as before. With `--max-size 1G` each is refused at the line that would
+pass it, both at 1,037 MiB, after 0.08 s and 1.48 s: what an unfold makes up to its limit is held
+until it stops. A whole-file fold names its size in its header, and one naming more than the limit
+is refused before anything unfolds: a zstd fold claiming 1 EiB, at 6 MiB.
+
+Within a limit the listing unfolds as fast as before there was one, by `table --index` in 0.46 s at
+a peak of 137 MiB, `text --index` 0.59 s at 177 MiB, `none` 0.45 s at 222 MiB, `deflate --whole`
+0.17 s at 139 MiB and zstd 0.09 s at 126 MiB, and line by line by deflate faster, in 0.60 s at
+157 MiB against 0.73 s at 320 MiB: each line is inflated onto the lines above it, which it leans on
+where they lie, rather than apart and joined to them at the end. `pack` is
+[below](#how-pack-unfolds).
+
+## How pack unfolds
+
+A line packed is one number, and a segment of 256 characters a number of 256 digits in the base of
+the characters the file uses: for the listing's 5,338, some 3,200 bits. Its digits came off one at a
+time, each a division of the whole number, and the listing, folded by pack, took 10.7 s to unfold,
+where it folds in 0.23 s on all cores and in 3.4 s on one. Now one division gives as many digits as
+a `u64` holds, five of the listing's, fifteen hex digits, which then come apart in the word, and a
+segment's bits are read 64 at a time. The listing unfolds in 2.4 s at a peak of 290 MiB; 52 MB of
+hex digits, 64 to a line, in 0.34 s against 1.29 s, where they fold in 0.07 s on all cores and
+0.53 s on one. Dividing each word of the number once rather than twice, for the quotient and for the
+remainder, gained nothing. A packed line unfolds on its own, so on every core the lines would take
+a fraction of that.
+
 ## Files folded together
 
 Files folded together share one unit, its code and its index learnt over all of them and kept once,
@@ -541,8 +572,10 @@ orimoji has deflate and zstd: brotli and xz came within a few percent of zstd 19
 On a Ryzen 9 9950X3D, 16 cores and 32 threads: the table and text squeezes, and grouping, on all of
 them unless said otherwise; the other squeezes, unfolding and the alphabets on one, which was all
 they used when they were measured. Every line squeeze now folds on every core: [Memory](#memory)
-has them on both. The alphabets folded and unfolded 1 MiB of random bytes, best of 5. Peak memory
-is the fold's maximum resident set; with a buffer in tmpfs counted, the peak of its memory cgroup,
+has them on both. The alphabets folded and unfolded 1 MiB of random bytes, best of 5. The unfolds in
+[Unfolding within a limit](#unfolding-within-a-limit) read standard input and wrote to `/dev/null`,
+best of 3, at the peak of their memory cgroup. Peak memory is otherwise the fold's maximum resident
+set; with a buffer in tmpfs counted, the peak of its memory cgroup,
 which charges tmpfs pages to the fold that wrote them. An indexed fold is measured with its index,
 kept as text. The listing is catalogames' local `steam-games.tsv`, from its sweep of
 2026-09-26, spelled out by `tools/steam_uncompressed.py`; the packed listing is that file as it is.

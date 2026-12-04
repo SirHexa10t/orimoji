@@ -664,3 +664,56 @@ fn an_index_the_earlier_fold_has_not_is_said_to_be_its_own() {
     assert!(said.contains("has no index") && !said.contains("no list paid"), "{said}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `unfold` refuses what would unfold past `--max-size`, before it does, saying how to allow it,
+/// and writes nothing; a run's files count together, since all are held until each has unfolded.
+/// Unless a limit is given there is none, as with `none`: a whole file claiming a terabyte unfolds
+/// as far as its stream goes, and is refused as damage only then.
+#[test]
+fn an_unfold_past_its_max_size_is_refused_and_writes_nothing() {
+    for squeeze in ["text", "table", "pack", "deflate"] {
+        let (ok, folded, said) = orimoji(&["fold", "-q", "-s", squeeze], LISTING);
+        assert!(ok, "{squeeze}: {said}");
+        let (size, short) = (LISTING.len().to_string(), (LISTING.len() - 1).to_string());
+        let (ok, back, said) = orimoji(&["unfold", "--max-size", &size], &folded);
+        assert!(ok && back == LISTING, "{squeeze}: {said}");
+        let (ok, back, said) = orimoji(&["unfold", "--max-size", &short], &folded);
+        assert!(!ok && back.is_empty(), "{squeeze}: refused");
+        assert!(said.contains(&format!("more than {short} bytes")), "{squeeze}: {said}");
+        assert!(said.contains("--max-size"), "{squeeze}: says how to allow it: {said}");
+    }
+
+    let (ok, whole, said) = orimoji(&["fold", "-q", "-s", "deflate", "--whole"], b"abc\n");
+    assert!(ok, "{said}");
+    let claims = String::from_utf8(whole).unwrap().replace(" size=4 ", " size=1099511627776 ");
+    for args in [&["unfold"][..], &["unfold", "--max-size", "none"]] {
+        let (ok, _, said) = orimoji(args, claims.as_bytes());
+        assert!(!ok && said.contains("came out"), "{args:?}: no limit, so damage: {said}");
+    }
+    let (ok, _, said) = orimoji(&["unfold", "--max-size", "1G"], claims.as_bytes());
+    assert!(!ok && said.contains("more than 1073741824 bytes"), "{said}");
+    let (ok, _, said) = orimoji(&["unfold", "--max-size", "2GB"], claims.as_bytes());
+    assert!(!ok && said.contains("is no size"), "{said}");
+
+    let dir = scratch("max-size");
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, NOTES[0]).unwrap();
+    std::fs::write(&b, NOTES[1]).unwrap();
+    let (ok, _, said) = orimoji(&["fold", "-q", "-s", "none", arg(&a), arg(&b)], b"");
+    assert!(ok, "{said}");
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    let (a_folded, b_folded) = (dir.join("a.txt.folded"), dir.join("b.txt.folded"));
+    let both = NOTES[0].len() + NOTES[1].len();
+    let short = (both - 1).to_string();
+    let args = ["unfold", "--max-size", &short, arg(&a_folded), arg(&b_folded)];
+    let (ok, _, said) = orimoji(&args, b"");
+    assert!(!ok && said.contains("b.txt.folded") && said.contains("files before it"), "{said}");
+    assert!(!a.exists() && !b.exists(), "nothing is written");
+    let both = both.to_string();
+    let (ok, _, said) =
+        orimoji(&["unfold", "--max-size", &both, arg(&a_folded), arg(&b_folded)], b"");
+    assert!(ok, "{said}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), NOTES[0]);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), NOTES[1]);
+}

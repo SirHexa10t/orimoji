@@ -1068,30 +1068,41 @@ pub(crate) fn squeeze(
     Ok(Squeezed { options: Vec::new(), tables: Tables::Table(table), body })
 }
 
+/// What a folded file of the table squeeze holds: refused at the line that would take it past
+/// `limit` bytes, before that line is made.
 pub(crate) fn unsqueeze(
     folded: &Folded<'_>,
     index: Option<&Index>,
+    limit: usize,
 ) -> Result<Vec<u8>, UnfoldError> {
     let table = Table::read(folded, index)?;
     let mut above = vec![0u64; table.columns.len()];
     let mut out = String::new();
     for (at, line) in folded.body.iter().enumerate() {
         if at > 0 {
+            super::newline_fits(out.len(), line, limit)?;
             out.push('\n');
         }
         if line.text.is_empty() {
             continue;
         }
         if let Some(kept) = line.text.strip_prefix(' ') {
-            out.push_str(&unescape(kept).map_err(|problem| super::corrupt(line, &problem))?);
+            let kept = unescape(kept).map_err(|problem| super::corrupt(line, &problem))?;
+            if kept.len() > limit - out.len() {
+                return Err(super::too_large(line, limit));
+            }
+            out.push_str(&kept);
             continue;
         }
         let bits = super::bits_of(folded, line)?;
         let mut reader = bits.reader();
-        let row = table.read_row(&mut reader, &mut above, usize::MAX).map_err(|(column, _)| {
-            super::corrupt(line, &format!("column {} doesn't decode", column + 1))
-        })?;
-        out.push_str(&row);
+        match table.read_row(&mut reader, &mut above, limit - out.len()) {
+            Ok(row) => out.push_str(&row),
+            Err((_, Misread::TooLarge)) => return Err(super::too_large(line, limit)),
+            Err((column, Misread::Corrupt)) => {
+                return Err(super::corrupt(line, &format!("column {} doesn't decode", column + 1)));
+            }
+        }
         if !reader.rest_is_zero() {
             return Err(super::corrupt(line, "bits are left over after the row"));
         }
@@ -1194,9 +1205,8 @@ fn table_of(unit: &Unit, alphabet: Alphabet) -> Result<Table, UnfoldError> {
     }
     let text = match choices.deflated {
         // Tables are never more than a few times what they deflate to.
-        true => {
-            super::deflate::inflate(&bytes, &[], Some(64 * bytes.len() + (1 << 20))).map_err(bad)?
-        }
+        true => super::deflate::inflate(&bytes, 64 * bytes.len() + (1 << 20))
+            .map_err(|error| bad(error.to_string()))?,
         false => bytes,
     };
     let text = String::from_utf8(text).map_err(|_| bad("its tables aren't UTF-8".to_string()))?;

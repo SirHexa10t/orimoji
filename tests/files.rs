@@ -89,7 +89,8 @@ fn files_folded_beside_themselves_unfold_back_beside_those() {
         std::fs::remove_file(path).unwrap();
     }
     assert!(folded.indexing.index().is_some(), "their common words are worth an index");
-    let back = files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    let back =
+        files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX).unwrap();
     assert_eq!(back, paths);
     for (path, bytes) in &originals {
         assert_eq!(&std::fs::read(path).unwrap(), bytes);
@@ -144,7 +145,7 @@ fn a_file_unlike_the_rest_folds_alone_and_the_rest_share() {
     for path in &paths {
         std::fs::remove_file(path).unwrap();
     }
-    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX).unwrap();
     assert_eq!(std::fs::read(&drawing).unwrap(), example("long_ascii_anime_postergirl.txt"));
     assert_eq!(std::fs::read_to_string(&paths[4]).unwrap(), chapter(4));
     std::fs::remove_dir_all(dir).unwrap();
@@ -161,7 +162,7 @@ fn files_folded_in_place_unfold_in_place_and_keep_their_permissions() {
     assert_eq!(folded.written, paths);
     let text = std::fs::read_to_string(&paths[0]).unwrap();
     assert!(text.starts_with("=== orimoji 3 text two-byte orinv="), "{text}");
-    files::unfold_files(&paths, None, None, &Output::InPlace).unwrap();
+    files::unfold_files(&paths, None, None, &Output::InPlace, usize::MAX).unwrap();
     for (path, bytes) in &originals {
         assert_eq!(&std::fs::read(path).unwrap(), bytes);
     }
@@ -216,7 +217,7 @@ fn folds_waiting_to_be_weighed_are_buffered_beside_the_files_and_leave_nothing_b
     for path in &paths {
         std::fs::remove_file(path).unwrap();
     }
-    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX).unwrap();
     assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), rows(0));
     assert_eq!(std::fs::read(&paths[1]).unwrap(), example("small_braille_kirino.txt"));
     std::fs::remove_dir_all(dir).unwrap();
@@ -295,7 +296,7 @@ fn auto_folds_together_the_tables_and_the_texts_that_share_each_by_their_squeeze
     for path in &paths {
         std::fs::remove_file(path).unwrap();
     }
-    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX).unwrap();
     assert_eq!(std::fs::read_to_string(&paths[2]).unwrap(), chapter(3));
     assert_eq!(std::fs::read_to_string(&paths[3]).unwrap(), rows(0));
     assert_eq!(std::fs::read_to_string(&paths[5]).unwrap(), rows(1000));
@@ -329,7 +330,7 @@ fn text_files_folded_together_share_an_orinv_named_after_their_folder() {
     // Moved away, the .orinv is given instead.
     let moved = dir.join("kept.orinv");
     std::fs::rename(&orinv, &moved).unwrap();
-    match files::unfold_files(&folded.written, None, None, &Output::default()) {
+    match files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX) {
         Err(FilesError::Unfold { path, error: UnfoldError::NeedsOrinv(named) }) => {
             assert_eq!(path, folded.written[0]);
             assert_eq!(named, chapters.join("chapters.orinv").display().to_string());
@@ -340,12 +341,13 @@ fn text_files_folded_together_share_an_orinv_named_after_their_folder() {
     let pair = [put(&chapters, "x.txt", chapter(10)), put(&chapters, "y.txt", chapter(11))];
     let other = files::fold_files(&pair, &how, &Output::Suffix(".else".into())).unwrap();
     assert_eq!(orinv_of(&other).as_ref(), Some(&orinv));
-    match files::unfold_files(&folded.written, None, None, &Output::default()) {
+    match files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX) {
         Err(FilesError::Unfold { error: UnfoldError::WrongOrinv, .. }) => {}
         other => panic!("{other:?}"),
     }
     std::fs::remove_file(&orinv).unwrap();
-    files::unfold_files(&folded.written, None, Some(&moved), &Output::default()).unwrap();
+    files::unfold_files(&folded.written, None, Some(&moved), &Output::default(), usize::MAX)
+        .unwrap();
     for (path, text) in paths.iter().zip(texts) {
         assert_eq!(std::fs::read_to_string(path).unwrap(), text);
     }
@@ -373,7 +375,13 @@ fn scattered_files_keep_their_orinv_beside_the_first() {
     let how = Fold { orinv_dir: Some(elsewhere.clone()), ..how };
     let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
     assert_eq!(orinv_of(&folded), Some(elsewhere.join("a.orinv")), "there, still named after a");
-    let back = files::unfold_files(&folded.written, None, None, &Output::Suffix(".ori".into()));
+    let back = files::unfold_files(
+        &folded.written,
+        None,
+        None,
+        &Output::Suffix(".ori".into()),
+        usize::MAX,
+    );
     assert_eq!(back.unwrap(), paths);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -415,7 +423,7 @@ fn an_orinv_other_files_need_is_kept_and_a_file_can_join_its_set() {
     assert_eq!(orinv_of(&joined).as_ref(), Some(&orinv));
     assert_eq!(std::fs::read_to_string(&orinv).unwrap(), unit);
     std::fs::remove_file(&fifth).unwrap();
-    files::unfold_files(&joined.written, None, None, &Output::default()).unwrap();
+    files::unfold_files(&joined.written, None, None, &Output::default(), usize::MAX).unwrap();
     assert_eq!(std::fs::read_to_string(&fifth).unwrap(), chapter(5));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -462,7 +470,7 @@ fn halves_of_a_table_share_its_models_in_an_orinv() {
         std::fs::remove_file(path).unwrap();
     }
     let written: Vec<PathBuf> = folded.written.iter().chain(&joined.written).cloned().collect();
-    files::unfold_files(&written, None, None, &Output::default()).unwrap();
+    files::unfold_files(&written, None, None, &Output::default(), usize::MAX).unwrap();
     assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), rows(1000));
     assert_eq!(std::fs::read_to_string(&third).unwrap(), rows(2000));
     std::fs::remove_dir_all(dir).unwrap();
@@ -567,7 +575,7 @@ fn two_chapters_share_an_orinv_and_two_drawings_fold_alone() {
     for path in &paths {
         std::fs::remove_file(path).unwrap();
     }
-    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX).unwrap();
     for (path, bytes) in paths.iter().zip(&originals) {
         assert_eq!(&std::fs::read(path).unwrap(), bytes);
     }
@@ -609,9 +617,40 @@ fn files_of_two_kinds_get_an_orinv_each() {
     for path in &paths {
         std::fs::remove_file(path).unwrap();
     }
-    files::unfold_files(&folded.written, None, None, &Output::default()).unwrap();
+    files::unfold_files(&folded.written, None, None, &Output::default(), usize::MAX).unwrap();
     for (path, bytes) in paths.iter().zip(&originals) {
         assert_eq!(&std::fs::read(path).unwrap(), bytes);
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A run unfolds no more than its limit, its files together, since each is held until all have
+/// unfolded: the file that would pass it is refused, saying how much the files before it came to,
+/// and nothing is written.
+#[test]
+fn files_unfold_within_their_limit_together_or_none_is_written() {
+    let dir = scratch("limit");
+    let texts = drawings(&dir);
+    let paths: Vec<PathBuf> = texts.iter().map(|(path, _)| path.clone()).collect();
+    let how = Fold::new(Squeeze::None { whole: false }, Alphabet::Base64Url);
+    let folded = files::fold_files(&paths, &how, &Output::default()).unwrap();
+    for path in &paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    let (first, second) = (texts[0].1.len(), texts[1].1.len());
+    let unfold =
+        |limit| files::unfold_files(&folded.written, None, None, &Output::default(), limit);
+    for (limit, refused, after) in [(first - 1, 0, 0), (first + second - 1, 1, first)] {
+        match unfold(limit) {
+            Err(FilesError::TooLarge { path, limit: said, after: before, .. }) => {
+                assert_eq!((path, said, before), (folded.written[refused].clone(), limit, after));
+            }
+            other => panic!("{limit}: {other:?}"),
+        }
+        assert!(paths.iter().all(|path| !path.exists()), "{limit}: nothing is written");
+    }
+    unfold(first + second).unwrap();
+    for (path, bytes) in &texts {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
 }

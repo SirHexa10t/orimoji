@@ -385,19 +385,23 @@ pub(crate) fn needed(
     }
 }
 
+/// What `folded` holds, given the index it needs if it keeps it beside it: refused
+/// ([`UnfoldError::TooLarge`]) where it would come to more than `limit` bytes, before those bytes
+/// are made.
 pub(crate) fn unsqueeze(
     folded: &Folded<'_>,
     index: Option<&Index>,
+    limit: usize,
 ) -> Result<Vec<u8>, UnfoldError> {
     let index = needed(folded, index)?;
     let index = index.as_ref();
     match folded.header.squeeze.as_str() {
-        "none" => plain::unsqueeze(folded),
-        "pack" => pack::unsqueeze(folded),
-        "text" => text::unsqueeze(folded, index),
-        "table" => table::unsqueeze(folded, index),
-        "deflate" => deflate::unsqueeze(folded),
-        "zstd" => zstd::unsqueeze(folded),
+        "none" => plain::unsqueeze(folded, limit),
+        "pack" => pack::unsqueeze(folded, limit),
+        "text" => text::unsqueeze(folded, index, limit),
+        "table" => table::unsqueeze(folded, index, limit),
+        "deflate" => deflate::unsqueeze(folded, limit),
+        "zstd" => zstd::unsqueeze(folded, limit),
         other => Err(UnfoldError::Header(format!("`{other}` is no squeeze this orimoji knows"))),
     }
 }
@@ -432,6 +436,16 @@ pub(crate) fn size(folded: &Folded<'_>) -> Result<usize, UnfoldError> {
     size.ok_or_else(|| UnfoldError::Header("a whole-file squeeze needs `size=<bytes>`".into()))
 }
 
+/// The size a whole-file squeeze says it folded, refused on the header's line where it is more
+/// than `limit`: before anything is unfolded.
+pub(crate) fn size_within(folded: &Folded<'_>, limit: usize) -> Result<usize, UnfoldError> {
+    let size = size(folded)?;
+    match size <= limit {
+        true => Ok(size),
+        false => Err(UnfoldError::TooLarge { line: 1, limit }),
+    }
+}
+
 /// What a whole-file squeeze unfolded, if it is the size its header says.
 pub(crate) fn sized(folded: &Folded<'_>, unfolded: Vec<u8>) -> Result<Vec<u8>, UnfoldError> {
     let size = size(folded)?;
@@ -453,21 +467,46 @@ pub(crate) fn stream_of(folded: &Folded<'_>) -> Result<Vec<u8>, UnfoldError> {
     Ok(stream)
 }
 
-/// A body of a line for each line, each turned back into its bytes by `unsqueeze`.
+/// A body of a line for each line, each turned back into its bytes by `unsqueeze`: refused at the
+/// line that would take it past `limit` bytes.
 pub(crate) fn lines_of(
     folded: &Folded<'_>,
+    limit: usize,
     unsqueeze: impl Fn(&FileLine<'_>, Vec<u8>) -> Result<Vec<u8>, UnfoldError>,
 ) -> Result<Vec<u8>, UnfoldError> {
     let mut out = Vec::new();
     for (at, line) in folded.body.iter().enumerate() {
         if at > 0 {
+            newline_fits(out.len(), line, limit)?;
             out.push(b'\n');
         }
         if !line.text.is_empty() {
-            out.extend(unsqueeze(line, bytes_of(folded, line)?)?);
+            let bytes = unsqueeze(line, bytes_of(folded, line)?)?;
+            if bytes.len() > limit - out.len() {
+                return Err(too_large(line, limit));
+            }
+            out.extend(bytes);
         }
     }
     Ok(out)
+}
+
+/// Whether the newline before `line` fits after `len` bytes within `limit`: refused at `line`
+/// where it doesn't.
+pub(crate) fn newline_fits(
+    len: usize,
+    line: &FileLine<'_>,
+    limit: usize,
+) -> Result<(), UnfoldError> {
+    match len < limit {
+        true => Ok(()),
+        false => Err(too_large(line, limit)),
+    }
+}
+
+/// Refused at `line`: the text would come to more than `limit` bytes.
+pub(crate) fn too_large(line: &FileLine<'_>, limit: usize) -> UnfoldError {
+    UnfoldError::TooLarge { line: line.number, limit }
 }
 
 pub(crate) fn corrupt(line: &FileLine<'_>, problem: &str) -> UnfoldError {

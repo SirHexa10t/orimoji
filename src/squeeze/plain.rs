@@ -24,9 +24,12 @@ pub(crate) fn squeeze(input: &[u8], whole: bool) -> Squeezed {
     Squeezed { options, tables: super::Tables::Lines(Vec::new()), body }
 }
 
-pub(crate) fn unsqueeze(folded: &Folded<'_>) -> Result<Vec<u8>, UnfoldError> {
+pub(crate) fn unsqueeze(folded: &Folded<'_>, limit: usize) -> Result<Vec<u8>, UnfoldError> {
     match folded.header.has("whole") {
-        true => super::sized(folded, super::stream_of(folded)?),
-        false => super::lines_of(folded, |_, bytes| Ok(bytes)),
+        true => {
+            super::size_within(folded, limit)?;
+            super::sized(folded, super::stream_of(folded)?)
+        }
+        false => super::lines_of(folded, limit, |_, bytes| Ok(bytes)),
     }
 }

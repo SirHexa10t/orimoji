@@ -175,6 +175,12 @@ struct UnfoldArgs {
     /// it.
     #[arg(long, value_name = "FILE")]
     orinv: Option<PathBuf>,
+    /// The most an unfold makes, its files together, as it holds them all until each has
+    /// unfolded: a file that would pass it is refused before it does, so a damaged or hostile
+    /// one can't fill the memory. Bytes, or a number then K, M, G or T, as in 500M or 2G; or none,
+    /// for no limit.
+    #[arg(long, value_name = "SIZE", default_value = "none", value_parser = orimoji::size_limit)]
+    max_size: usize,
 }
 
 fn main() -> ExitCode {
@@ -476,6 +482,9 @@ fn hint(error: files::FilesError) -> Box<dyn Error> {
             path.display()
         )
         .into(),
+        error @ files::FilesError::TooLarge { .. } => {
+            format!("{error}: give a larger --max-size, or --max-size none").into()
+        }
         error => error.into(),
     }
 }
@@ -502,7 +511,7 @@ fn tell_judged(judged: Judged, limit: Option<&str>) {
 fn unfold(args: UnfoldArgs) -> Result<(), Box<dyn Error>> {
     let one_stream = args.files.one_stream()?;
     let index = args.index.as_ref().map(read_index).transpose()?;
-    let orinv = args.orinv.as_deref();
+    let (orinv, max) = (args.orinv.as_deref(), args.max_size);
     if one_stream {
         let path = args.files.files.first().cloned().unwrap_or_else(|| PathBuf::from("-"));
         let text = read_text(&path)?;
@@ -511,10 +520,10 @@ fn unfold(args: UnfoldArgs) -> Result<(), Box<dyn Error>> {
             _ => PathBuf::from("."),
         };
         let unfolded =
-            files::unfold_stream(&text, &path, index.as_ref(), orinv, &from).map_err(hint)?;
+            files::unfold_stream(&text, &path, index.as_ref(), orinv, &from, max).map_err(hint)?;
         return Ok(write(args.files.output.as_ref(), &unfolded)?);
     }
-    files::unfold_files(&args.files.files, index.as_ref(), orinv, &args.files.output())
+    files::unfold_files(&args.files.files, index.as_ref(), orinv, &args.files.output(), max)
         .map_err(hint)?;
     Ok(())
 }
