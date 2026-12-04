@@ -3,11 +3,12 @@
 //! own line and the few below, and the file still diffs.
 
 use super::{Body, Line, Squeezed};
-use crate::container::Folded;
+use crate::container::{Folded, Line as FileLine};
 use crate::error::{FoldError, UnfoldError};
 use crate::parallel;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use std::collections::VecDeque;
+use std::ops::Range;
 
 pub(crate) fn squeeze(input: &[u8], lean: Option<usize>) -> Result<Squeezed, FoldError> {
     let Some(lean) = lean else {
@@ -57,34 +58,81 @@ pub(crate) fn unsqueeze(folded: &Folded<'_>, limit: usize) -> Result<Vec<u8>, Un
         folded.header.value("lean").and_then(|lean| lean.parse().ok()).ok_or_else(|| {
             UnfoldError::Header("deflate a line at a time needs `lean=<lines>`".into())
         })?;
+    if lean == 0 {
+        // Each line alone: on every core.
+        return super::unfold_lines(folded, limit, |range, out: &mut Vec<u8>, limit| {
+            for at in range {
+                let line = &folded.body[at];
+                if at > 0 {
+                    super::newline_fits(out.len(), line, limit)?;
+                    out.push(b'\n');
+                }
+                if !line.text.is_empty() {
+                    let start = out.len();
+                    inflate_line(&super::bytes_of(folded, line)?, out, start, limit, line)?;
+                }
+            }
+            Ok(())
+        });
+    }
     // The lines a line leans on are the end of what is unfolded so far, each with its newline:
     // they are read where they lie, from where the first of them starts, and the line inflates
-    // onto them.
-    let mut out = Vec::new();
-    let mut leaned_on: VecDeque<usize> = VecDeque::new();
-    for (at, line) in folded.body.iter().enumerate() {
-        if at > 0 {
-            super::newline_fits(out.len(), line, limit)?;
-            out.push(b'\n');
-        }
-        let start = out.len();
-        if !line.text.is_empty() {
-            let bytes = super::bytes_of(folded, line)?;
-            let from = leaned_on.front().copied().unwrap_or(start);
-            match inflate_onto(&bytes, &mut out, from, limit) {
-                Ok(()) => {}
-                Err(Inflate::TooLarge) => return Err(super::too_large(line, limit)),
-                Err(Inflate::Corrupt(problem)) => return Err(super::corrupt(line, &problem)),
+    // onto them. So the lines inflate in order, on one core; their bytes come out of the alphabet
+    // on every core before, a batch of chunks at a time.
+    let pieces = |range: &Range<usize>| {
+        let mut pieces = Vec::with_capacity(range.len());
+        for line in &folded.body[range.clone()] {
+            let piece = match line.text.is_empty() {
+                true => Ok(Vec::new()),
+                false => super::bytes_of(folded, line),
+            };
+            let wrong = piece.is_err();
+            pieces.push(piece);
+            // The lines below a line that doesn't read are never reached.
+            if wrong {
+                break;
             }
         }
-        if lean > 0 {
+        (range.start, pieces)
+    };
+    let mut out = Vec::new();
+    let mut leaned_on: VecDeque<usize> = VecDeque::new();
+    parallel::map_batched(&super::chunks_of(folded), pieces, |(first, pieces)| {
+        for (at, piece) in (first..).zip(pieces) {
+            let line = &folded.body[at];
+            if at > 0 {
+                super::newline_fits(out.len(), line, limit)?;
+                out.push(b'\n');
+            }
+            let start = out.len();
+            if !line.text.is_empty() {
+                let from = leaned_on.front().copied().unwrap_or(start);
+                inflate_line(&piece?, &mut out, from, limit, line)?;
+            }
             leaned_on.push_back(start);
             if leaned_on.len() > lean {
                 leaned_on.pop_front();
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
+}
+
+/// `bytes` inflated onto `out`, leaning on what it holds from `from` on, as the body line `line`:
+/// refused at it where it doesn't inflate, or where `out` would pass `limit` bytes.
+fn inflate_line(
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+    from: usize,
+    limit: usize,
+    line: &FileLine<'_>,
+) -> Result<(), UnfoldError> {
+    match inflate_onto(bytes, out, from, limit) {
+        Ok(()) => Ok(()),
+        Err(Inflate::TooLarge) => Err(super::too_large(line, limit)),
+        Err(Inflate::Corrupt(problem)) => Err(super::corrupt(line, &problem)),
+    }
 }
 
 /// The lines above, each with its newline, as the dictionary for the next one.

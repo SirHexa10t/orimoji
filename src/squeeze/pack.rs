@@ -219,7 +219,7 @@ fn digits_off<E>(
 }
 
 /// What a folded file of pack holds: refused at the line that would take it past `limit` bytes,
-/// before that line is made.
+/// before that line is made. On every core, as each line is packed on its own.
 pub(crate) fn unsqueeze(folded: &Folded<'_>, limit: usize) -> Result<Vec<u8>, UnfoldError> {
     let sections = container::sections(&folded.tables);
     let lines = sections.iter().find(|(name, _)| *name == "characters").map(|(_, lines)| lines);
@@ -237,27 +237,30 @@ pub(crate) fn unsqueeze(folded: &Folded<'_>, limit: usize) -> Result<Vec<u8>, Un
     }
     let base = chars.len().max(2) as u64;
     let width = segment_width(base);
-    let mut out = String::new();
-    for (at, line) in folded.body.iter().enumerate() {
-        if at > 0 {
-            super::newline_fits(out.len(), line, limit)?;
-            out.push('\n');
-        }
-        if line.text.is_empty() {
-            continue;
-        }
-        let bits = super::bits_of(folded, line)?;
-        let no_line = || super::corrupt(line, "these bits pack no line");
-        unpack(&bits, base, width, no_line, |digit| {
-            let past = || super::corrupt(line, "a character past the table");
-            let c = *chars.get(digit as usize).ok_or_else(past)?;
-            if c.len_utf8() > limit - out.len() {
-                return Err(super::too_large(line, limit));
+    let out = super::unfold_lines(folded, limit, |range, out: &mut String, limit| {
+        for at in range {
+            let line = &folded.body[at];
+            if at > 0 {
+                super::newline_fits(out.len(), line, limit)?;
+                out.push('\n');
             }
-            out.push(c);
-            Ok(())
-        })?;
-    }
+            if line.text.is_empty() {
+                continue;
+            }
+            let bits = super::bits_of(folded, line)?;
+            let no_line = || super::corrupt(line, "these bits pack no line");
+            unpack(&bits, base, width, no_line, |digit| {
+                let past = || super::corrupt(line, "a character past the table");
+                let c = *chars.get(digit as usize).ok_or_else(past)?;
+                if c.len_utf8() > limit - out.len() {
+                    return Err(super::too_large(line, limit));
+                }
+                out.push(c);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
     Ok(out.into_bytes())
 }
 

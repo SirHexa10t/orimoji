@@ -56,6 +56,7 @@ use crate::squeeze::scan::{Known, Read, Scan};
 use crate::squeeze::table;
 use crate::squeeze::text::{self, Misread, TableChoices, TextCode};
 use std::collections::HashSet;
+use std::ops::Range;
 
 /// The parts' format, the first thing the choices say: an orimoji reads its own and every earlier
 /// one, and refuses a newer one by its number. Format 2 records how the table writes its code
@@ -502,7 +503,8 @@ pub fn fold_using_data_of(
 /// What `lines` folded with `unit` hold, back in their text, joined by newlines. Refused if the
 /// unit's choices, table and index don't belong together, if a line is damaged (by its number,
 /// counting from 1), or if the text would come to more than `limit` bytes, before those bytes
-/// are made.
+/// are made. On every core, as each line is spelled on its own; what it makes and refuses is the
+/// same on any number.
 pub fn unfold<S: AsRef<str>>(
     lines: &[S],
     unit: &Unit,
@@ -510,38 +512,46 @@ pub fn unfold<S: AsRef<str>>(
     limit: usize,
 ) -> Result<String, UnfoldError> {
     let code = code_of(unit, alphabet)?;
-    let mut out = String::new();
-    for (at, line) in lines.iter().enumerate() {
-        let number = at + 1;
-        if at > 0 {
-            if out.len() >= limit {
-                return Err(UnfoldError::TooLarge { line: number, limit });
+    let lines: Vec<&str> = lines.iter().map(AsRef::as_ref).collect();
+    let unfold = |range: Range<usize>, (): &mut (), out: &mut String, limit: usize| {
+        for at in range {
+            let number = at + 1;
+            if at > 0 {
+                if out.len() >= limit {
+                    return Err(UnfoldError::TooLarge { line: number, limit });
+                }
+                out.push('\n');
             }
-            out.push('\n');
-        }
-        let line = line.as_ref();
-        if line.is_empty() {
-            continue;
-        }
-        let bits = alphabet
-            .unfold_bits(line)
-            .map_err(|error| UnfoldError::Alphabet { line: number, error })?;
-        let mut reader = bits.reader();
-        let corrupt =
-            |problem: &str| UnfoldError::Corrupt { line: number, problem: problem.into() };
-        match code.read_within(&mut reader, limit - out.len()) {
-            Err(Misread::TooLarge) => return Err(UnfoldError::TooLarge { line: number, limit }),
-            Err(Misread::Corrupt) => return Err(corrupt("these bits spell no line")),
-            Ok(_) if !exactly(line, &bits, &reader, alphabet) => {
-                return Err(corrupt("more after the line's end than the zeros that fill it out"));
+            let line = lines[at];
+            if line.is_empty() {
+                continue;
             }
-            Ok(text) if text.is_empty() => {
-                return Err(corrupt("a line that spells nothing, where an empty line is empty"));
+            let bits = alphabet
+                .unfold_bits(line)
+                .map_err(|error| UnfoldError::Alphabet { line: number, error })?;
+            let mut reader = bits.reader();
+            let corrupt =
+                |problem: &str| UnfoldError::Corrupt { line: number, problem: problem.into() };
+            match code.read_within(&mut reader, limit - out.len()) {
+                Err(Misread::TooLarge) => {
+                    return Err(UnfoldError::TooLarge { line: number, limit });
+                }
+                Err(Misread::Corrupt) => return Err(corrupt("these bits spell no line")),
+                Ok(_) if !exactly(line, &bits, &reader, alphabet) => {
+                    let problem = "more after the line's end than the zeros that fill it out";
+                    return Err(corrupt(problem));
+                }
+                Ok(text) if text.is_empty() => {
+                    let problem = "a line that spells nothing, where an empty line is empty";
+                    return Err(corrupt(problem));
+                }
+                Ok(text) => out.push_str(&text),
             }
-            Ok(text) => out.push_str(&text),
         }
-    }
-    Ok(out)
+        Ok(())
+    };
+    let starts = |chunks: &[Range<usize>], _| vec![Some(()); chunks.len()];
+    parallel::unfold_chunks(&lines, |line| line.len() + 1, limit, (), starts, unfold)
 }
 
 /// Whether lines folded with these `choices` need an index to unfold.

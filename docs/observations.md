@@ -31,15 +31,15 @@ with its first 400 rows.
 
 | Squeeze, into base64url | Folded file | In git | A line per line | Fold / unfold |
 |---|--:|--:|---|--:|
-| `table --index` | 14% | 56% | yes | 0.3 s / 0.5 s |
+| `table --index` | 14% | 56% | yes | 0.3 s / 0.1 s |
 | `table` | 83% | 143% | yes | |
-| `text --index` | 36% | 97% | yes | 0.3 s / 0.6 s |
+| `text --index` | 36% | 97% | yes | 0.3 s / 0.1 s |
 | `text` | 87% | 150% | yes | |
 | `deflate`, leaning on the line above | 62% | 255% | yes | |
 | `none` | 133% | 152% | yes | |
 | `pack` | 206% | 855% | yes | |
 | `deflate --whole` | 24% | 101% | no | |
-| `zstd`, level 19 | 16% | 65% | no | 22.3 s / 0.1 s |
+| `zstd`, level 19 | 16% | 65% | no | 22.3 s / 0.04 s |
 
 Sizes are against the file, an indexed fold's index inside it; *in git* is against what git stores
 for the file itself (zlib, 16,813,162 bytes). Indexed, the table squeeze takes less than zstd over
@@ -329,7 +329,8 @@ a peak of 137 MiB, `text --index` 0.59 s at 177 MiB, `none` 0.45 s at 222 MiB, `
 0.17 s at 139 MiB and zstd 0.09 s at 126 MiB, and line by line by deflate faster, in 0.60 s at
 157 MiB against 0.73 s at 320 MiB: each line is inflated onto the lines above it, which it leans on
 where they lie, rather than apart and joined to them at the end. `pack` is
-[below](#how-pack-unfolds).
+[below](#how-pack-unfolds). Those are on one core, as every unfold then was; on every core, see
+[Unfolding on every core](#unfolding-on-every-core).
 
 ## How pack unfolds
 
@@ -341,8 +342,62 @@ a `u64` holds, five of the listing's, fifteen hex digits, which then come apart 
 segment's bits are read 64 at a time. The listing unfolds in 2.4 s at a peak of 290 MiB; 52 MB of
 hex digits, 64 to a line, in 0.34 s against 1.29 s, where they fold in 0.07 s on all cores and
 0.53 s on one. Dividing each word of the number once rather than twice, for the quotient and for the
-remainder, gained nothing. A packed line unfolds on its own, so on every core the lines would take
-a fraction of that.
+remainder, gained nothing. A packed line unfolds on its own, and on every core the listing unfolds
+in 0.17 s ([below](#unfolding-on-every-core)).
+
+## Unfolding on every core
+
+Every squeeze unfolds on every core it is given, as the line squeezes fold, into the same text, and
+refused at the same line, as on one. The body's lines are cut into chunks of about 64 KiB, by the
+bytes they take in the file, and a batch of four chunks a thread is unfolded at once, each onto a
+text of its own within an equal share of what the limit leaves; the batch is then put onto the text
+in order. The shares together are no more than what the limit leaves, so what a text that would pass
+its limit makes at once stays within the limit on many threads, as on one. A chunk that found no
+room in its share, or
+anything amiss, is unfolded again in its turn onto the text itself, as one core unfolds it, and so
+is refused alike. A table's rows hang on the numbers the rows above them leave, which a chunk can't
+know until the chunks above it are read; but its bits read without them, so each chunk is read
+twice: first, on every core, for what its rows do to the numbers each column carries down, and then
+into text from the numbers the chunks above it leave. Lines that lean on the lines above them
+inflate onto them in order; only their characters are read on every core, as a whole-file squeeze's
+are.
+
+The listing spelled out (89 MiB), unfolded on one thread and on 32, best of 3, at the peak of the
+process's resident set:
+
+| Unfold of the listing | One thread | 32 threads |
+|---|--:|--:|
+| `pack` | 2.42 s, 283 MiB | 0.17 s, 287 MiB |
+| `text --index` | 0.59 s, 176 MiB | 0.09 s, 194 MiB |
+| `table --index` | 0.46 s, 135 MiB | 0.09 s, 163 MiB |
+| `none` | 0.47 s, 217 MiB | 0.07 s, 225 MiB |
+| `none --whole` | 0.56 s, 243 MiB | 0.08 s, 249 MiB |
+| `deflate --lean 0`, each line alone | 0.68 s, 170 MiB | 0.07 s, 188 MiB |
+| `deflate`, leaning on the line above | 0.62 s, 153 MiB | 0.41 s, 161 MiB |
+| `deflate --whole` | 0.17 s, 137 MiB | 0.09 s, 141 MiB |
+| `zstd` | 0.10 s, 123 MiB | 0.04 s, 125 MiB |
+
+The packed listing (31 MiB) unfolds by pack in 0.06 s against 0.74, by the table squeeze in 0.08 s
+against 0.40, and by the text squeeze in 0.07 s against 0.39.
+
+On one thread every unfold takes as long as before, in as much memory, within 3 MiB. Reading a
+table's rows twice first cost one thread 5 to 11%, though one thread reads them once: the function
+that reads a cell, called from the first reading too, was no longer made a part of the one that
+reads a row. The first reading now reads a list's items itself.
+
+On 32 threads an unfold takes more memory, the more as its chunks make more text: `pack`, whose
+lines take more in the file than the text they make, 4 MiB more, `none` 8, the text squeeze 18 and
+the table squeeze 28, whose lines make six and a half times their bytes. One glibc arena for every
+thread (`MALLOC_ARENA_MAX=1`) takes as much, in 2.5 s, so it isn't the arenas glibc keeps for each
+thread apart. Smaller batches take less, and longer: a chunk a thread, the table squeeze 148 MiB in
+0.11 s and `pack` 284 MiB in 0.23 s; chunks of 32 KiB, the table squeeze 159 MiB in 0.09 s.
+
+Of the two folded files made to show what one can stand for ([above](#unfolding-within-a-limit)),
+the deflated line is one chunk, and unfolds as on one thread. The `.ori` of 5,000 runs unfolds in
+0.56 s against 2.91 s, at a peak of 2,079 MiB against 1,966, its memory cgroup's; within 1 GiB it is
+refused at the same line, 2,627, after 1.63 s against 1.47 s, at a peak of 1,060 MiB against 1,035:
+each of its chunks would make some 100 MB, past its share of the limit, so each is unfolded again in
+its turn, up to the line that passes the limit.
 
 ## Files folded together
 
@@ -491,8 +546,9 @@ same tables the folded file did, and the two are within a few hundred bytes. Fol
 takes as long either way, 0.3 s; unfolding takes 0.46 s against 0.42 s, at a peak of 142 MiB
 against 124, since an `.ori` is read into lines of its own before it unfolds, where a folded file
 is read where it lies. Those peaks are with glibc's own sizes for its allocator; with the command's
-([Memory](#memory)), the `.ori` unfolds at 134 MiB, as fast. On the packed listing the `.ori` was
-99.56% of the folded file.
+([Memory](#memory)), the `.ori` unfolds at 134 MiB, as fast. All of that is on one core: on 32
+threads the `.ori` unfolds in 0.09 s and the folded file in 0.08 s, at 163 and 151 MiB. On the
+packed listing the `.ori` was 99.56% of the folded file.
 
 The listing cut in halves, given together, shares one unit in an `.orinv`, as chapters do: indexed,
 its two `.ori` files and the `.orinv` take 13,358,524 bytes, 153 more than the listing folded whole,
@@ -571,17 +627,20 @@ orimoji has deflate and zstd: brotli and xz came within a few percent of zstd 19
 
 On a Ryzen 9 9950X3D, 16 cores and 32 threads: the table and text squeezes, and grouping, on all of
 them unless said otherwise; the other squeezes, unfolding and the alphabets on one, which was all
-they used when they were measured. Every line squeeze now folds on every core: [Memory](#memory)
-has them on both. The alphabets folded and unfolded 1 MiB of random bytes, best of 5. The unfolds in
-[Unfolding within a limit](#unfolding-within-a-limit) read standard input and wrote to `/dev/null`,
-best of 3, at the peak of their memory cgroup. Peak memory is otherwise the fold's maximum resident
-set; with a buffer in tmpfs counted, the peak of its memory cgroup,
-which charges tmpfs pages to the fold that wrote them. An indexed fold is measured with its index,
-kept as text. The listing is catalogames' local `steam-games.tsv`, from its sweep of
-2026-09-26, spelled out by `tools/steam_uncompressed.py`; the packed listing is that file as it is.
-The drawings are arterminal's examples as arterminal saves them. The size in git is zlib at level
-6, git's default for packs. `orimoji measure` made the result tables; the deflate rows
-under [Lines leaning on lines](#lines-leaning-on-lines) and the whole-file compressors came from a
-scratch benchmark of the same libraries, and crumple's sizes from arterminal itself. The parts, runs
-and pixels of the drawings against crumple came from a decoder of crumple's version 1, run over
-arterminal's `.crumpled` examples.
+they used when they were measured. Every line squeeze now folds on every core, and every squeeze
+unfolds on every core: [Memory](#memory) and [Unfolding on every core](#unfolding-on-every-core)
+have them on both. The alphabets folded and unfolded 1 MiB of random bytes, best of 5. The unfolds
+in [Unfolding within a limit](#unfolding-within-a-limit) read standard input and wrote to
+`/dev/null`, best of 3, at the peak of their memory cgroup; those in [Unfolding on every
+core](#unfolding-on-every-core) the same, one thread by `taskset -c 0`, at the peak of the process's
+resident set, but for the two files made to show, at their cgroup's. Peak memory is otherwise the
+fold's maximum resident set; with a buffer in tmpfs counted, the peak of its memory cgroup, which
+charges tmpfs pages to the fold that wrote them. An indexed fold is measured with its index, kept as
+text. The listing is catalogames' local `steam-games.tsv`, from its sweep of 2026-09-26, spelled out
+by `tools/steam_uncompressed.py`; the packed listing is that file as it is. The drawings are
+arterminal's examples as arterminal saves them. The size in git is zlib at level 6, git's default
+for packs. `orimoji measure` made the result tables; the deflate rows under [Lines leaning on
+lines](#lines-leaning-on-lines) and the whole-file compressors came from a scratch benchmark of the
+same libraries, and crumple's sizes from arterminal itself. The parts, runs and pixels of the
+drawings against crumple came from a decoder of crumple's version 1, run over arterminal's
+`.crumpled` examples.

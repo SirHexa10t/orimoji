@@ -95,13 +95,6 @@ numbers behind them are in [observations.md](observations.md).
   at a time (a column's, the spelling's) could keep the ones that pay and drop the rest.
 - **`auto`, measured every way.** Measuring, `auto` weighs the squeeze it chose without its index;
   it could weigh every candidate both ways instead, for about twice the time.
-- **Unfolding on every core.** The line squeezes fold on every core and unfold on one, so the
-  listing unfolds slower than it folds, in about 0.5 s against 0.3, and by pack in 2.4 s against
-  0.23. A text's lines unfold each on its own, as pack's do; deflate's lean on the lines above them
-  as unfolded, so they unfold in order. A table's rows hang on the numbers in the rows above, which
-  a chunk can't know until the chunks above it are read; but its bits read without them, so each
-  chunk could be read twice, as folding reads it: once for the numbers it leaves, then into text
-  from the numbers above it.
 
 ## At the end
 

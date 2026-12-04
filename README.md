@@ -38,9 +38,13 @@ squeezes, `.folded` for the others), as the caller chooses.
 | `zstd` | The whole file. | no |
 | `none` | The bytes as they are. | without `--whole` |
 
-The line squeezes work on every core orimoji is given, a chunk of lines on each, and put what each
-gives back in order: the folded text is the same, byte for byte, on one core or on 32, as
-[tools/same_output.py](tools/same_output.py) checks for every way of folding and unfolding.
+The line squeezes fold on every core orimoji is given, and every squeeze unfolds on every core, a
+chunk of lines on each, and what each gives back is put in order: the folded text, and the text
+unfolded, are the same, byte for byte, on one core or on 32, as
+[tests/same_output.rs](tests/same_output.rs) checks for every way of folding and unfolding
+(`./SAME-OUTPUT-TEST.sh` runs its whole check, on larger inputs, in a memory cage); and an unfold
+past its limit, or of a damaged line, is refused on any number where one core refuses it
+([docs/observations.md](docs/observations.md#unfolding-on-every-core)).
 Given fewer (`taskset`), a fold takes longer, in about as much memory: with glibc, the command has
 the allocator give back the large blocks a fold frees, which it would otherwise keep, each thread's
 apart, unless the environment sets glibc's sizes for that itself

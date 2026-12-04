@@ -967,31 +967,33 @@ fn read_code(folded: &Folded<'_>, index: Option<&Index>) -> Result<TextCode, Unf
 }
 
 /// What a folded file of the text squeeze holds: refused at the line that would take it past
-/// `limit` bytes, before that line is made.
+/// `limit` bytes, before that line is made. On every core, as each line is spelled on its own.
 pub(crate) fn unsqueeze(
     folded: &Folded<'_>,
     index: Option<&Index>,
     limit: usize,
 ) -> Result<Vec<u8>, UnfoldError> {
     let code = read_code(folded, index)?;
-    let mut out = Vec::new();
-    for (at, line) in folded.body.iter().enumerate() {
-        if at > 0 {
-            super::newline_fits(out.len(), line, limit)?;
-            out.push(b'\n');
+    super::unfold_lines(folded, limit, |range, out: &mut Vec<u8>, limit| {
+        for at in range {
+            let line = &folded.body[at];
+            if at > 0 {
+                super::newline_fits(out.len(), line, limit)?;
+                out.push(b'\n');
+            }
+            if line.text.is_empty() {
+                continue;
+            }
+            let bits = super::bits_of(folded, line)?;
+            let mut reader = bits.reader();
+            match code.read_within(&mut reader, limit - out.len()) {
+                Ok(text) if reader.rest_is_zero() => out.extend_from_slice(text.as_bytes()),
+                Err(Misread::TooLarge) => return Err(super::too_large(line, limit)),
+                _ => return Err(super::corrupt(line, "these bits spell no line")),
+            }
         }
-        if line.text.is_empty() {
-            continue;
-        }
-        let bits = super::bits_of(folded, line)?;
-        let mut reader = bits.reader();
-        match code.read_within(&mut reader, limit - out.len()) {
-            Ok(text) if reader.rest_is_zero() => out.extend_from_slice(text.as_bytes()),
-            Err(Misread::TooLarge) => return Err(super::too_large(line, limit)),
-            _ => return Err(super::corrupt(line, "these bits spell no line")),
-        }
-    }
-    Ok(out)
+        Ok(())
+    })
 }
 
 #[cfg(test)]

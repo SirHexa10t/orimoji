@@ -168,6 +168,51 @@ enum Read {
     End,
 }
 
+/// A unit as its bits code it, before a distance is taken from the number before it.
+enum Coded<'a> {
+    /// A value its column lists.
+    Listed(&'a str),
+    /// Spelled out.
+    Spelled(String),
+    /// A number.
+    Number(u64),
+    /// A number's distance from the number before it, as [`zigzag`] folds it.
+    Distance(u64),
+    /// A list's end.
+    End,
+}
+
+/// What the rows of a chunk leave as the number a column carries down to the row below, told
+/// without the number above them: the last number they set, or the number above if they set
+/// none, moved by the distances read since.
+#[derive(Clone, Copy, Default)]
+struct Carry {
+    set: Option<u64>,
+    moved: i128,
+}
+
+impl Carry {
+    /// A unit read, which sets the number where it is one.
+    fn track(&mut self, unit: &str) {
+        if let Some(number) = number(unit) {
+            *self = Carry { set: Some(number), moved: 0 };
+        }
+    }
+
+    /// A distance read, as [`zigzag`] `folded` it; `None` where the moves come to more than it can
+    /// hold, as no number could.
+    fn moved_by(&mut self, folded: u64) -> Option<()> {
+        self.moved = self.moved.checked_add(distance(folded))?;
+        Some(())
+    }
+
+    /// The number below the rows, from `above` them: `None` where it is no number, as no row
+    /// would leave.
+    fn below(self, above: u64) -> Option<u64> {
+        u64::try_from(i128::from(self.set.unwrap_or(above)) + self.moved).ok()
+    }
+}
+
 impl Column {
     fn write_cell(&self, writer: &mut BitWriter, cell: &str, above: &mut u64, spell: &TextCode) {
         match self.list {
@@ -252,32 +297,53 @@ impl Column {
         spell: &TextCode,
         room: usize,
     ) -> Result<Read, Misread> {
-        if let Some(values) = &self.values {
-            match &values.entries[values.decoder.read(reader).ok_or(Misread::Corrupt)?] {
-                Entry::Value(value) if value.len() > room => return Err(Misread::TooLarge),
-                Entry::Value(value) => {
-                    track(value, before);
-                    return Ok(Read::Unit(value.clone()));
-                }
-                Entry::End => return Ok(Read::End),
-                Entry::Esc => {}
+        let unit = match self.read_coded(reader, spell, room)? {
+            Coded::End => return Ok(Read::End),
+            Coded::Listed(value) => {
+                track(value, before);
+                return Ok(Read::Unit(value.to_string()));
             }
-        }
-        let unit = match &self.numbers {
-            None => spell.read_within(reader, room)?,
-            Some(numbers) => match numbers.read(reader).ok_or(Misread::Corrupt)? {
-                Class::Spell => spell.read_within(reader, room)?,
-                Class::Number(number) if self.kind == Kind::Delta => {
-                    unzigzag(number, *before).ok_or(Misread::Corrupt)?.to_string()
-                }
-                Class::Number(number) => number.to_string(),
-            },
+            Coded::Spelled(text) => text,
+            Coded::Number(number) => number.to_string(),
+            Coded::Distance(distance) => {
+                unzigzag(distance, *before).ok_or(Misread::Corrupt)?.to_string()
+            }
         };
         if unit.len() > room {
             return Err(Misread::TooLarge);
         }
         track(&unit, before);
         Ok(Read::Unit(unit))
+    }
+
+    /// A unit as its bits code it, read without the number before it (which [`Column::read_unit`]
+    /// then takes a distance from): refused where the bits don't read, or where a value or a
+    /// spelling would come to more than `room` bytes.
+    // Always made a part of `read_unit` (and of `Table::carry_row`): as a call of its own, which
+    // two callers made it, every row unfolded 2 to 5% slower on one core.
+    #[inline(always)]
+    fn read_coded<'a>(
+        &'a self,
+        reader: &mut BitReader<'_>,
+        spell: &TextCode,
+        room: usize,
+    ) -> Result<Coded<'a>, Misread> {
+        if let Some(values) = &self.values {
+            match &values.entries[values.decoder.read(reader).ok_or(Misread::Corrupt)?] {
+                Entry::Value(value) if value.len() > room => return Err(Misread::TooLarge),
+                Entry::Value(value) => return Ok(Coded::Listed(value)),
+                Entry::End => return Ok(Coded::End),
+                Entry::Esc => {}
+            }
+        }
+        Ok(match &self.numbers {
+            None => Coded::Spelled(spell.read_within(reader, room)?),
+            Some(numbers) => match numbers.read(reader).ok_or(Misread::Corrupt)? {
+                Class::Spell => Coded::Spelled(spell.read_within(reader, room)?),
+                Class::Number(number) if self.kind == Kind::Delta => Coded::Distance(number),
+                Class::Number(number) => Coded::Number(number),
+            },
+        })
     }
 
     /// The units of `cell` this column spells out, as [`Column::write_cell`] would.
@@ -345,11 +411,15 @@ fn zigzag(number: u64, before: u64) -> Option<u64> {
 }
 
 fn unzigzag(folded: u64, before: u64) -> Option<u64> {
-    let distance = match folded % 2 {
+    u64::try_from(before as i128 + distance(folded)).ok()
+}
+
+/// The distance [`zigzag`] folded.
+fn distance(folded: u64) -> i128 {
+    match folded % 2 {
         0 => (folded / 2) as i128,
         _ => -((folded / 2) as i128) - 1,
-    };
-    u64::try_from(before as i128 + distance).ok()
+    }
 }
 
 fn bit_length(number: u64) -> usize {
@@ -875,6 +945,70 @@ impl Table {
         Ok(row)
     }
 
+    /// What a row's bits do to the numbers its columns carry down, read without those numbers,
+    /// each unit in `room` bytes at most: refused where they don't so read.
+    fn carry_row(
+        &self,
+        reader: &mut BitReader<'_>,
+        carries: &mut [Carry],
+        room: usize,
+    ) -> Result<(), Misread> {
+        for (column, carry) in self.columns.iter().zip(carries) {
+            if column.list.is_some() {
+                // A list's items are coded from the item before, never from the row above, so
+                // they are only read past, up to the list's end. (Not with `read_cell`, which is
+                // then made a call of its own in `read_row`, and every row is read slower.)
+                let (mut before, spell) = (0, &self.spell);
+                while let Read::Unit(_) = column.read_unit(reader, &mut before, spell, room)? {}
+                continue;
+            }
+            match column.read_coded(reader, &self.spell, room)? {
+                Coded::End => return Err(Misread::Corrupt),
+                Coded::Listed(value) => carry.track(value),
+                Coded::Spelled(text) => carry.track(&text),
+                Coded::Number(number) => *carry = Carry { set: Some(number), moved: 0 },
+                Coded::Distance(folded) => carry.moved_by(folded).ok_or(Misread::Corrupt)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The numbers above each chunk's rows, in each column, as unfolding the rows above finds
+    /// them: read from their bits (which `bits` gives for the line at a place: none for a line
+    /// that holds no row, `Err` where they don't read) without the numbers above those, on every
+    /// core, each unit in `room` bytes at most. `None` from the first chunk whose rows above
+    /// don't so read, as they would be found wrong unfolded.
+    fn starts<E>(
+        &self,
+        chunks: &[Range<usize>],
+        room: usize,
+        bits: impl Fn(usize) -> Result<Option<crate::bits::Bits>, E> + Sync,
+    ) -> Vec<Option<Vec<u64>>> {
+        if chunks.is_empty() {
+            return Vec::new();
+        }
+        let width = self.columns.len();
+        let above_last = &chunks[..chunks.len() - 1];
+        let carries = parallel::map(above_last, |range| {
+            let mut carries = vec![Carry::default(); width];
+            for at in range.clone() {
+                let Some(bits) = bits(at).ok()? else { continue };
+                self.carry_row(&mut bits.reader(), &mut carries, room).ok()?;
+            }
+            Some(carries)
+        });
+        let mut above = Some(vec![0u64; width]);
+        let mut starts = Vec::with_capacity(chunks.len());
+        starts.push(above.clone());
+        for carries in carries {
+            above = above.zip(carries).and_then(|(above, carries)| {
+                above.into_iter().zip(carries).map(|(above, carry)| carry.below(above)).collect()
+            });
+            starts.push(above.clone());
+        }
+        starts
+    }
+
     fn read(folded: &Folded<'_>, index: Option<&Index>) -> Result<Self, UnfoldError> {
         Self::from_lines(&folded.tables, index)
     }
@@ -1069,44 +1203,64 @@ pub(crate) fn squeeze(
 }
 
 /// What a folded file of the table squeeze holds: refused at the line that would take it past
-/// `limit` bytes, before that line is made.
+/// `limit` bytes, before that line is made. On every core: a row's bits read without the numbers
+/// the rows above carry down, so each chunk's are read twice, once for the numbers it leaves, and
+/// then into text from the numbers above it (see [`parallel::unfold_chunks`]).
 pub(crate) fn unsqueeze(
     folded: &Folded<'_>,
     index: Option<&Index>,
     limit: usize,
 ) -> Result<Vec<u8>, UnfoldError> {
     let table = Table::read(folded, index)?;
-    let mut above = vec![0u64; table.columns.len()];
-    let mut out = String::new();
-    for (at, line) in folded.body.iter().enumerate() {
-        if at > 0 {
-            super::newline_fits(out.len(), line, limit)?;
-            out.push('\n');
+    let bits = |at: usize| {
+        let line = &folded.body[at];
+        match line.text.is_empty() || line.text.starts_with(' ') {
+            true => Ok(None),
+            false => super::bits_of(folded, line).map(Some),
         }
-        if line.text.is_empty() {
-            continue;
-        }
-        if let Some(kept) = line.text.strip_prefix(' ') {
-            let kept = unescape(kept).map_err(|problem| super::corrupt(line, &problem))?;
-            if kept.len() > limit - out.len() {
-                return Err(super::too_large(line, limit));
+    };
+    let unfold = |range: Range<usize>, above: &mut Vec<u64>, out: &mut String, limit: usize| {
+        for at in range {
+            let line = &folded.body[at];
+            if at > 0 {
+                super::newline_fits(out.len(), line, limit)?;
+                out.push('\n');
             }
-            out.push_str(&kept);
-            continue;
-        }
-        let bits = super::bits_of(folded, line)?;
-        let mut reader = bits.reader();
-        match table.read_row(&mut reader, &mut above, limit - out.len()) {
-            Ok(row) => out.push_str(&row),
-            Err((_, Misread::TooLarge)) => return Err(super::too_large(line, limit)),
-            Err((column, Misread::Corrupt)) => {
-                return Err(super::corrupt(line, &format!("column {} doesn't decode", column + 1)));
+            if line.text.is_empty() {
+                continue;
+            }
+            if let Some(kept) = line.text.strip_prefix(' ') {
+                let kept = unescape(kept).map_err(|problem| super::corrupt(line, &problem))?;
+                if kept.len() > limit - out.len() {
+                    return Err(super::too_large(line, limit));
+                }
+                out.push_str(&kept);
+                continue;
+            }
+            let bits = super::bits_of(folded, line)?;
+            let mut reader = bits.reader();
+            match table.read_row(&mut reader, above, limit - out.len()) {
+                Ok(row) => out.push_str(&row),
+                Err((_, Misread::TooLarge)) => return Err(super::too_large(line, limit)),
+                Err((column, Misread::Corrupt)) => {
+                    let problem = format!("column {} doesn't decode", column + 1);
+                    return Err(super::corrupt(line, &problem));
+                }
+            }
+            if !reader.rest_is_zero() {
+                return Err(super::corrupt(line, "bits are left over after the row"));
             }
         }
-        if !reader.rest_is_zero() {
-            return Err(super::corrupt(line, "bits are left over after the row"));
-        }
-    }
+        Ok(())
+    };
+    let out = parallel::unfold_chunks(
+        &folded.body,
+        |line| line.text.len() + 1,
+        limit,
+        vec![0u64; table.columns.len()],
+        |chunks, room| table.starts(chunks, room, bits),
+        unfold,
+    )?;
     Ok(out.into_bytes())
 }
 
@@ -1309,7 +1463,7 @@ pub(crate) fn listed(unit: &Unit, alphabet: Alphabet) -> Result<Vec<String>, Unf
 /// What `lines` folded with the table `unit` holds are, back in their text, joined by newlines.
 /// Refused if the unit's choices and table don't belong together, if a line is damaged (by its
 /// number, counting from 1), or if the text would come to more than `limit` bytes, before those
-/// bytes are made.
+/// bytes are made. On every core, as [`unsqueeze`] unfolds a folded file's rows.
 pub(crate) fn unfold<S: AsRef<str>>(
     lines: &[S],
     unit: &Unit,
@@ -1317,52 +1471,145 @@ pub(crate) fn unfold<S: AsRef<str>>(
     limit: usize,
 ) -> Result<String, UnfoldError> {
     let table = table_of(unit, alphabet)?;
-    let mut above = vec![0u64; table.columns.len()];
-    let mut out = String::new();
-    for (at, line) in lines.iter().enumerate() {
-        let number = at + 1;
-        let too_large = UnfoldError::TooLarge { line: number, limit };
-        if at > 0 {
-            if out.len() >= limit {
-                return Err(too_large);
-            }
-            out.push('\n');
+    let lines: Vec<&str> = lines.iter().map(AsRef::as_ref).collect();
+    let bits = |at: usize| {
+        let line = lines[at];
+        match line.is_empty() || line.starts_with(' ') {
+            true => Ok(None),
+            false => alphabet.unfold_bits(line).map(Some),
         }
-        let corrupt =
-            |problem: &str| UnfoldError::Corrupt { line: number, problem: problem.to_string() };
-        let line = line.as_ref();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(kept) = line.strip_prefix(' ') {
-            let kept = unescape(kept).map_err(|problem| corrupt(&problem))?;
-            if out.len() + kept.len() > limit {
-                return Err(too_large);
+    };
+    let unfold = |range: Range<usize>, above: &mut Vec<u64>, out: &mut String, limit: usize| {
+        for at in range {
+            let number = at + 1;
+            let too_large = UnfoldError::TooLarge { line: number, limit };
+            if at > 0 {
+                if out.len() >= limit {
+                    return Err(too_large);
+                }
+                out.push('\n');
             }
-            out.push_str(&kept);
-            continue;
-        }
-        let bits = alphabet
-            .unfold_bits(line)
-            .map_err(|error| UnfoldError::Alphabet { line: number, error })?;
-        let mut reader = bits.reader();
-        match table.read_row(&mut reader, &mut above, limit - out.len()) {
-            Err((_, Misread::TooLarge)) => return Err(too_large),
-            Err((column, Misread::Corrupt)) => {
-                return Err(corrupt(&format!("column {} doesn't decode", column + 1)));
+            let corrupt =
+                |problem: &str| UnfoldError::Corrupt { line: number, problem: problem.to_string() };
+            let line = lines[at];
+            if line.is_empty() {
+                continue;
             }
-            Ok(_) if alphabet.fold_bits(&bits.prefix(reader.position())) != line => {
-                return Err(corrupt("more after the row's end than the zeros that fill it out"));
+            if let Some(kept) = line.strip_prefix(' ') {
+                let kept = unescape(kept).map_err(|problem| corrupt(&problem))?;
+                if out.len() + kept.len() > limit {
+                    return Err(too_large);
+                }
+                out.push_str(&kept);
+                continue;
             }
-            Ok(row) => out.push_str(&row),
+            let bits = alphabet
+                .unfold_bits(line)
+                .map_err(|error| UnfoldError::Alphabet { line: number, error })?;
+            let mut reader = bits.reader();
+            match table.read_row(&mut reader, above, limit - out.len()) {
+                Err((_, Misread::TooLarge)) => return Err(too_large),
+                Err((column, Misread::Corrupt)) => {
+                    return Err(corrupt(&format!("column {} doesn't decode", column + 1)));
+                }
+                Ok(_) if alphabet.fold_bits(&bits.prefix(reader.position())) != line => {
+                    let problem = "more after the row's end than the zeros that fill it out";
+                    return Err(corrupt(problem));
+                }
+                Ok(row) => out.push_str(&row),
+            }
         }
-    }
-    Ok(out)
+        Ok(())
+    };
+    parallel::unfold_chunks(
+        &lines,
+        |line| line.len() + 1,
+        limit,
+        vec![0u64; table.columns.len()],
+        |chunks, room| table.starts(chunks, room, bits),
+        unfold,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table the tests unfold on many threads (see `squeeze::tests`) has a column of each kind
+    /// whose numbers a chunk's first pass carries down differently: distances, numbers, lists
+    /// (which carry nothing), and listed values that are numbers.
+    #[test]
+    fn the_table_unfolded_on_many_threads_has_every_kind_of_column() {
+        let text = super::super::tests::every_kind_of_line(1500);
+        let squeeze = crate::squeeze::Squeeze::Table(TableOptions::default());
+        let how = crate::Fold { readable: true, ..crate::Fold::new(squeeze, Alphabet::Base64Url) };
+        let folded = crate::fold(text.as_bytes(), &how.indexed()).unwrap().text;
+        let folded = crate::container::parse(&folded).unwrap();
+        let index = super::super::needed(&folded, None).unwrap();
+        let table = Table::read(&folded, index.as_ref()).unwrap();
+        let kinds: Vec<String> = table.columns.iter().map(Column::describe).collect();
+        for kind in ["delta", "number", "list", "values"] {
+            let has = kinds.iter().any(|kinds| kinds.split('\t').any(|word| word == kind));
+            assert!(has, "no column of {kind}: {kinds:?}");
+        }
+        let lists_numbers = table.columns.iter().any(|column| {
+            let mut entries = column.values.iter().flat_map(|values| &values.entries);
+            entries.any(|entry| matches!(entry, Entry::Value(value) if number(value).is_some()))
+        });
+        assert!(lists_numbers, "no column lists numbers: {kinds:?}");
+    }
+
+    /// What a chunk's rows carry down, told without the number above them, is what reading them
+    /// from that number leaves, whatever sets it and moves it, in any order: so a chunk below
+    /// them starts from the number it is unfolded from.
+    #[test]
+    fn a_carry_is_what_the_rows_leave() {
+        // A unit that sets the number, or not, or a distance that moves it.
+        enum Read {
+            Unit(&'static str),
+            Moved(i128),
+        }
+        let reads = [
+            Read::Unit("7"),
+            Read::Moved(5),
+            Read::Moved(-3),
+            Read::Unit("n/a"),
+            Read::Unit("007"),
+            Read::Moved(-40),
+            Read::Unit("1000"),
+            Read::Moved(2),
+        ];
+        for above in [0, 9, 50, 1 << 40, u64::MAX - 4] {
+            for from in 0..reads.len() {
+                for to in from..=reads.len() {
+                    let (mut carry, mut read) = (Carry::default(), Some(above));
+                    for unit in &reads[from..to] {
+                        match unit {
+                            Read::Unit(unit) => {
+                                carry.track(unit);
+                                if let (Some(before), Some(number)) = (&mut read, number(unit)) {
+                                    *before = number;
+                                }
+                            }
+                            Read::Moved(by) => {
+                                let folded = match *by >= 0 {
+                                    true => (*by * 2) as u64,
+                                    false => (-*by * 2 - 1) as u64,
+                                };
+                                carry.moved_by(folded).unwrap();
+                                read = read.and_then(|before| unzigzag(folded, before));
+                            }
+                        }
+                    }
+                    // Rows that would be refused, a distance taking the number past what it can
+                    // be, leave no number to tell.
+                    if let Some(read) = read {
+                        assert_eq!(carry.below(above), Some(read), "{above}, reads {from}..{to}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn numbers_and_distances_read_back_as_written() {

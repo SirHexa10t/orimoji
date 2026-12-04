@@ -23,6 +23,7 @@ use crate::error::{FoldError, UnfoldError};
 use crate::escape::{escape, unescape};
 use crate::index::Index;
 use crate::parallel;
+use std::ops::Range;
 
 /// How data is made smaller before it is folded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,37 +459,71 @@ pub(crate) fn sized(folded: &Folded<'_>, unfolded: Vec<u8>) -> Result<Vec<u8>, U
     }
 }
 
-/// The bytes of a body that is one stream in pieces.
+/// The bytes of a body that is one stream in pieces: each chunk of pieces out of its alphabet on
+/// every core, a batch of chunks at a time, put together in order.
 pub(crate) fn stream_of(folded: &Folded<'_>) -> Result<Vec<u8>, UnfoldError> {
+    let pieces = |range: &Range<usize>| {
+        let mut pieces = Vec::new();
+        for line in &folded.body[range.clone()] {
+            pieces.extend_from_slice(&bytes_of(folded, line)?);
+        }
+        Ok::<_, UnfoldError>(pieces)
+    };
     let mut stream = Vec::new();
-    for line in &folded.body {
-        stream.extend(bytes_of(folded, line)?);
-    }
+    parallel::map_batched(&chunks_of(folded), pieces, |pieces| {
+        stream.extend_from_slice(&pieces?);
+        Ok(())
+    })?;
     Ok(stream)
 }
 
+/// A body's lines cut into an unfold's chunks, by the bytes they take in the file.
+pub(crate) fn chunks_of(folded: &Folded<'_>) -> Vec<Range<usize>> {
+    parallel::chunks_to_unfold(&folded.body, |line| line.text.len() + 1)
+}
+
 /// A body of a line for each line, each turned back into its bytes by `unsqueeze`: refused at the
-/// line that would take it past `limit` bytes.
+/// line that would take it past `limit` bytes. On every core, as each line unfolds on its own.
 pub(crate) fn lines_of(
     folded: &Folded<'_>,
     limit: usize,
-    unsqueeze: impl Fn(&FileLine<'_>, Vec<u8>) -> Result<Vec<u8>, UnfoldError>,
+    unsqueeze: impl Fn(&FileLine<'_>, Vec<u8>) -> Result<Vec<u8>, UnfoldError> + Sync,
 ) -> Result<Vec<u8>, UnfoldError> {
-    let mut out = Vec::new();
-    for (at, line) in folded.body.iter().enumerate() {
-        if at > 0 {
-            newline_fits(out.len(), line, limit)?;
-            out.push(b'\n');
-        }
-        if !line.text.is_empty() {
-            let bytes = unsqueeze(line, bytes_of(folded, line)?)?;
-            if bytes.len() > limit - out.len() {
-                return Err(too_large(line, limit));
+    unfold_lines(folded, limit, |range, out: &mut Vec<u8>, limit| {
+        for at in range {
+            let line = &folded.body[at];
+            if at > 0 {
+                newline_fits(out.len(), line, limit)?;
+                out.push(b'\n');
             }
-            out.extend(bytes);
+            if !line.text.is_empty() {
+                let bytes = unsqueeze(line, bytes_of(folded, line)?)?;
+                if bytes.len() > limit - out.len() {
+                    return Err(too_large(line, limit));
+                }
+                out.extend(bytes);
+            }
         }
-    }
-    Ok(out)
+        Ok(())
+    })
+}
+
+/// A body whose lines each unfold on their own, unfolded on every core (see
+/// [`parallel::unfold_chunks`]): `unfold` is one core's way, for the body lines at some places,
+/// onto the text it is given, refused where the text would pass the limit it is given.
+pub(crate) fn unfold_lines<U: parallel::Unfolded>(
+    folded: &Folded<'_>,
+    limit: usize,
+    unfold: impl Fn(Range<usize>, &mut U, usize) -> Result<(), UnfoldError> + Sync,
+) -> Result<U, UnfoldError> {
+    parallel::unfold_chunks(
+        &folded.body,
+        |line| line.text.len() + 1,
+        limit,
+        (),
+        |chunks, _| vec![Some(()); chunks.len()],
+        |range, (), out, limit| unfold(range, out, limit),
+    )
 }
 
 /// Whether the newline before `line` fits after `len` bytes within `limit`: refused at `line`
@@ -514,9 +549,231 @@ pub(crate) fn corrupt(line: &FileLine<'_>, problem: &str) -> UnfoldError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bits::BitWriter;
+    use crate::parallel::Taken;
+
+    /// A text of every kind of line the squeezes tell apart: rows of a table (an id that mostly
+    /// counts up and now and then down, a number or now and then a word where one would be, a
+    /// value of a few, a list of tags, empty or not, and a word), comments, lines of another
+    /// number of cells, empty lines, and long lines.
+    pub(crate) fn every_kind_of_line(count: usize) -> String {
+        let colours = ["red", "green", "blue", "amber"];
+        let mut id = 5000u64;
+        let mut text = String::new();
+        for n in 0..count {
+            match n % 37 {
+                5 => text.push_str(&format!("# a comment on row {n}")),
+                11 => {}
+                17 => text.push_str(&format!("two\tcells {n}")),
+                29 => text.push_str(&"a long line ".repeat(30 + n % 50)),
+                _ => {
+                    id = match n % 13 {
+                        0 => id - 3,
+                        _ => id + 1 + (n as u64 * 7) % 5,
+                    };
+                    let number = match n % 23 {
+                        0 => "n/a".to_string(),
+                        _ => (n as u64 * 2_654_435_761 % (1 << 32)).to_string(),
+                    };
+                    let tags: Vec<String> =
+                        (0..n % 5).map(|k| format!("tag{}", (n * 13 + k * 7) % 31)).collect();
+                    let (colour, tags) = (colours[n % 4], tags.join(","));
+                    let (word, year, stars) = (n % 61, 1990 + n / 40, 1 + n * 7 % 5);
+                    text.push_str(&format!(
+                        "{id}\t{number}\t{colour}\t{tags}\tword{word}\t{year}\t{stars}"
+                    ));
+                }
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// The lines of a folded file's body, or of an `.ori`'s, as the file holds them.
+    fn body_of(folded: &str) -> Vec<&str> {
+        match crate::ori::is_ori(folded) {
+            true => folded.lines().skip_while(|&line| line != "=== body ===").skip(1).collect(),
+            false => container::parse(folded).unwrap().body.iter().map(|line| line.text).collect(),
+        }
+    }
+
+    /// `folded` damaged a seventh, three sevenths and six sevenths of the way down its body: at
+    /// the first line there with two characters that differ, a character no alphabet has put in
+    /// its middle, or two of its characters swapped; or that line left out.
+    fn damaged(folded: &str) -> Vec<String> {
+        let lines: Vec<&str> = folded.lines().collect();
+        let first = lines.len() - body_of(folded).len();
+        let with = |at: usize, line: Option<String>| {
+            let mut damaged: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            match line {
+                Some(line) => damaged[at] = line,
+                None => drop(damaged.remove(at)),
+            }
+            damaged.iter().map(|line| format!("{line}\n")).collect::<String>()
+        };
+        let mut all = Vec::new();
+        for sevenths in [1, 3, 6] {
+            let from = first + (lines.len() - first) * sevenths / 7;
+            let Some((at, chars, swap)) = (from..lines.len()).find_map(|at| {
+                let chars: Vec<char> = lines[at].chars().collect();
+                let mut places = chars.len() / 2..chars.len().saturating_sub(1);
+                let swap = places.find(|&i| chars[i] != chars[i + 1]);
+                swap.map(|swap| (at, chars, swap))
+            }) else {
+                continue;
+            };
+            let mut odd = chars.clone();
+            odd[chars.len() / 2] = '\u{7f}';
+            let mut swapped = chars;
+            swapped.swap(swap, swap + 1);
+            all.push(with(at, Some(odd.into_iter().collect())));
+            all.push(with(at, Some(swapped.into_iter().collect())));
+            all.push(with(at, None));
+        }
+        assert_eq!(all.len(), 9, "three damages at each of three places");
+        all
+    }
+
+    /// An unfold's outcome, briefly: how many bytes it made, or why it was refused.
+    fn brief(outcome: &Result<Vec<u8>, String>) -> String {
+        match outcome {
+            Ok(bytes) => format!("{} bytes", bytes.len()),
+            Err(refused) => refused.clone(),
+        }
+    }
+
+    /// Folded `how`, `text` unfolds on many threads into what one core makes of it, each chunk
+    /// from the state the chunks above it leave, so that none is unfolded again; and within any
+    /// limit, and damaged anywhere, it is refused at the line one core refuses, as one core
+    /// refuses it.
+    fn unfolds_on_many_threads_as_on_one(how: &crate::Fold, text: &str) {
+        let readable = match how.readable {
+            true => ", readable",
+            false => "",
+        };
+        let way = format!("{} in {}{readable}", how.squeeze.describe(), how.alphabet);
+        let folded = crate::fold(text.as_bytes(), how).unwrap().text;
+        let body = body_of(&folded);
+        // About 40 chunks, which on 2 to 8 threads are a few batches.
+        let chunk = body.iter().map(|line| line.len() + 1).sum::<usize>() / 40;
+        let (chunks, _) = parallel::as_if(2, chunk, || {
+            parallel::chunks_to_unfold(&body, |line| line.len() + 1).len()
+        });
+        assert!(chunks >= 30, "{way}: {chunks} chunks");
+        let on = |threads, folded: &str, limit| {
+            let unfold = || crate::unfold_within(folded, None, limit);
+            let (unfolded, taken) = parallel::as_if(threads, chunk, unfold);
+            (unfolded.map_err(|error| format!("{error:?}")), taken)
+        };
+        let (one, taken) = on(1, &folded, usize::MAX);
+        assert!(one.as_deref() == Ok(text.as_bytes()), "{way}: {}", brief(&one));
+        assert_eq!(taken, Taken::default(), "{way}: one thread unfolds as one core");
+        // Lines that lean on the lines above them, and whole streams, inflate in order.
+        let in_order = matches!(how.squeeze, Squeeze::Deflate { lean } if lean != Some(0))
+            || !how.squeeze.by_line();
+        let every = match in_order {
+            true => Taken::default(),
+            false => Taken { at_once: chunks, again: 0 },
+        };
+        for threads in [2, 3, 8] {
+            let (many, taken) = on(threads, &folded, usize::MAX);
+            assert!(many == one, "{way} on {threads} threads: {}", brief(&many));
+            assert_eq!(taken, every, "{way} on {threads} threads: each chunk taken as made");
+        }
+        // Limits all along the text, on the edges of its lines too.
+        let size = text.len();
+        let mut limits = vec![0, 1, size / 3, size - 1, size, size + 1];
+        let lines = text.lines().count();
+        for edge in text.match_indices('\n').map(|(at, _)| at).step_by(lines / 6) {
+            limits.extend([edge.saturating_sub(1), edge, edge + 1]);
+        }
+        for limit in limits {
+            let (one, many) = (on(1, &folded, limit).0, on(3, &folded, limit).0);
+            assert!(many == one, "{way} within {limit}: {} against {}", brief(&many), brief(&one));
+        }
+        // Damaged, past a limit or not.
+        let mut refused = 0;
+        for damaged in damaged(&folded) {
+            for limit in [usize::MAX, size / 2] {
+                let (one, many) = (on(1, &damaged, limit).0, on(3, &damaged, limit).0);
+                assert!(many == one, "{way} damaged: {} against {}", brief(&many), brief(&one));
+                refused += usize::from(one.is_err());
+            }
+        }
+        assert!(refused > 0, "{way}: damage is refused somewhere");
+    }
+
+    /// A fold `squeeze` makes in `alphabet`, allowed to index, readable where `readable` says.
+    fn way(squeeze: Squeeze, alphabet: Alphabet, readable: bool) -> crate::Fold {
+        crate::Fold { readable, ..crate::Fold::new(squeeze, alphabet).indexed() }
+    }
+
+    /// Squeezes whose lines unfold each on its own unfold on many threads as on one core, in
+    /// alphabets of each kind: cut into slices of bits, read in blocks, and read as one number.
+    #[test]
+    fn lines_that_unfold_alone_unfold_on_many_threads_as_on_one() {
+        let text = every_kind_of_line(1500);
+        for how in [
+            way(Squeeze::None { whole: false }, Alphabet::Base64Url, false),
+            way(Squeeze::None { whole: false }, Alphabet::Base94, false),
+            way(Squeeze::Pack, Alphabet::Base64Url, false),
+            way(Squeeze::Pack, Alphabet::Z85, false),
+            way(Squeeze::Deflate { lean: Some(0) }, Alphabet::Base64Url, false),
+        ] {
+            unfolds_on_many_threads_as_on_one(&how, &text);
+        }
+    }
+
+    /// Lines that lean on the lines above them, and whole streams, unfold on many threads as on
+    /// one core: their characters read on many, what they inflate to in order.
+    #[test]
+    fn lines_that_lean_and_streams_unfold_on_many_threads_as_on_one() {
+        let text = every_kind_of_line(1500);
+        let mut ways = vec![
+            way(Squeeze::Deflate { lean: Some(1) }, Alphabet::Base64Url, false),
+            way(Squeeze::Deflate { lean: Some(3) }, Alphabet::Z85, false),
+            way(Squeeze::Deflate { lean: None }, Alphabet::Base64Url, false),
+            way(Squeeze::None { whole: true }, Alphabet::Cjk, false),
+        ];
+        if cfg!(feature = "zstd") {
+            ways.push(way(Squeeze::Zstd { level: 3 }, Alphabet::Base64Url, false));
+        }
+        for how in ways {
+            unfolds_on_many_threads_as_on_one(&how, &text);
+        }
+    }
+
+    /// The text squeeze's lines unfold on many threads as on one core, in an `.ori` and in a
+    /// folded file.
+    #[test]
+    fn text_unfolds_on_many_threads_as_on_one() {
+        let text = every_kind_of_line(1500);
+        for how in [
+            way(Squeeze::Text, Alphabet::Base64Url, false),
+            way(Squeeze::Text, Alphabet::Base64Url, true),
+            way(Squeeze::Text, Alphabet::Base94, false),
+        ] {
+            unfolds_on_many_threads_as_on_one(&how, &text);
+        }
+    }
+
+    /// A table's rows unfold on many threads as on one core, each chunk from the numbers the rows
+    /// above it leave, in an `.ori` and in a folded file.
+    #[test]
+    fn tables_unfold_on_many_threads_as_on_one() {
+        let text = every_kind_of_line(1500);
+        let table = || Squeeze::Table(TableOptions::default());
+        for how in [
+            way(table(), Alphabet::Base64Url, false),
+            way(table(), Alphabet::Base64Url, true),
+            way(table(), Alphabet::Z85, false),
+            way(table(), Alphabet::Cjk, true),
+        ] {
+            unfolds_on_many_threads_as_on_one(&how, &text);
+        }
+    }
 
     /// A body of many chunks folds into the file on every core as it would a line at a time on
     /// one, whatever its lines hold, and gives up past its deadline.
